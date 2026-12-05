@@ -72,6 +72,11 @@ public class FetchRequestManager extends AbstractFetch implements RequestManager
         networkClientDelegate.maybeThrowAuthFailure(node);
     }
 
+    @Override
+    protected boolean prefetchEnabled() {
+        return true;
+    }
+
     /**
      * {@inheritDoc}
      *
@@ -163,9 +168,9 @@ public class FetchRequestManager extends AbstractFetch implements RequestManager
 
             if (fetchRequests.isEmpty()) {
                 if (result.canWakeBufferIfNoFetchRequestsToSend()) {
-                    // If there's nothing to fetch because every fetchable partition already has buffered data,
-                    // wake up the FetchBuffer so it doesn't needlessly wait for a wakeup that won't come until
-                    // the data in the fetch buffer is consumed.
+                    // If no request can be sent while a fetchable partition has buffered data, wake up the
+                    // FetchBuffer so it doesn't needlessly wait for a wakeup that won't come until the data in
+                    // the fetch buffer is consumed.
                     fetchBuffer.wakeup();
                 }
                 pendingFetchRequestFuture.complete(null);
