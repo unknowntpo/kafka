@@ -32,6 +32,7 @@ import org.apache.kafka.common.internals.IdempotentCloser;
 import org.apache.kafka.common.message.FetchResponseData;
 import org.apache.kafka.common.protocol.ApiKeys;
 import org.apache.kafka.common.protocol.Errors;
+import org.apache.kafka.common.record.internal.MemoryRecords;
 import org.apache.kafka.common.requests.FetchRequest;
 import org.apache.kafka.common.requests.FetchResponse;
 import org.apache.kafka.common.utils.Time;
@@ -178,6 +179,11 @@ public abstract class AbstractFetch implements Closeable {
             final FetchMetricsAggregator metricAggregator = new FetchMetricsAggregator(metricsManager, partitions);
 
             Map<TopicPartition, Metadata.LeaderIdAndEpoch> partitionsWithUpdatedLeaderInfo = new HashMap<>();
+            // Lets the buffer of this response go back to the pool once every fetch made from it is done with it.
+            // If this method fails before the end, the lease keeps its hold and the buffer is never reused.
+            ReceiveBufferPool receiveBufferPool = receiveBufferPool();
+            ReceiveBufferPool.Lease receiveLease = receiveBufferPool != null ? new ReceiveBufferPool.Lease(receiveBufferPool) : null;
+
             for (Map.Entry<TopicPartition, FetchResponseData.PartitionData> entry : responseData.entrySet()) {
                 TopicPartition partition = entry.getKey();
                 FetchRequest.PartitionData requestData = data.sessionPartitions().get(partition);
@@ -222,8 +228,18 @@ public abstract class AbstractFetch implements Closeable {
                         partitionData,
                         metricAggregator,
                         fetchOffset);
+                if (receiveLease != null) {
+                    // before the fetch is added to the buffer, where another thread may drain it
+                    if (partitionData.records() instanceof MemoryRecords)
+                        completedFetch.receiveLease(receiveLease, ((MemoryRecords) partitionData.records()).buffer());
+                    else
+                        receiveLease.taint();
+                }
                 fetchBuffer.add(completedFetch);
             }
+
+            if (receiveLease != null)
+                receiveLease.release();
 
             if (!partitionsWithUpdatedLeaderInfo.isEmpty()) {
                 List<Node> leaderNodes = new ArrayList<>();
@@ -494,6 +510,16 @@ public abstract class AbstractFetch implements Closeable {
         // respecting its normal backoff. This case is only relevant when fetchable partitions exist but
         // the resulting request map is empty; otherwise the caller ignores this flag.
         return new FetchRequestPreparationResult(convert(fetchable), false);
+    }
+
+    /**
+     * The pool that the network client reads fetch responses into. The buffer of a response goes back to it once
+     * every {@link CompletedFetch} of the response was read to its end and no record handed out points into it.
+     *
+     * @return the pool, or null if the network client allocates a new buffer for every response
+     */
+    protected ReceiveBufferPool receiveBufferPool() {
+        return null;
     }
 
     /**

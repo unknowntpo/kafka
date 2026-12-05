@@ -29,6 +29,7 @@ import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.apache.kafka.common.message.FetchResponseData;
 import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.common.record.internal.ControlRecordType;
+import org.apache.kafka.common.record.internal.DefaultRecordBatch;
 import org.apache.kafka.common.record.internal.Record;
 import org.apache.kafka.common.record.internal.RecordBatch;
 import org.apache.kafka.common.requests.FetchRequest;
@@ -82,6 +83,20 @@ public class CompletedFetch {
     private boolean exhausted = false;
     private boolean initialized = false;
 
+    // The buffer of the response may go back to the pool only if no object that outlives this fetch points into
+    // it: no record, header or exception that was handed out. The records of a compressed batch are read from
+    // the decompressed stream into new buffers. The key, value and headers of the records of an uncompressed
+    // batch are slices of the response.
+    //
+    // True once something that was handed out may point into the bytes of the response. Only the thread that
+    // reads the records uses it.
+    private boolean responseMayBeReferenced;
+    // True once all records were read and nothing that was handed out points into the response. It is set by
+    // the thread that reads the records and read by the thread that drains this fetch.
+    private volatile boolean responseReusable;
+    // Gives the buffer of the response back to the pool. Null if the response is not from a pool.
+    private ReceiveBufferPool.Lease receiveLease;
+
     CompletedFetch(Logger log,
                    ConsumerSubscriptionState subscriptions,
                    BufferSupplier decompressionBufferSupplier,
@@ -126,6 +141,19 @@ public class CompletedFetch {
         return exhausted;
     }
 
+    /**
+     * Makes this fetch one part of the response that the lease tracks. Call it before the fetch is shared with
+     * other threads. {@link #drain()} releases the part.
+     *
+     * @param responseBytes the bytes of the records of this fetch, which are part of the response
+     */
+    void receiveLease(ReceiveBufferPool.Lease lease, ByteBuffer responseBytes) {
+        lease.attach(responseBytes);
+        synchronized (this) {
+            this.receiveLease = lease;
+        }
+    }
+
 
     /**
      * After each partition is parsed, we update the current metric totals with the total bytes
@@ -146,12 +174,37 @@ public class CompletedFetch {
             maybeCloseRecordStream();
             cachedRecordException = null;
             this.isConsumed = true;
+            releaseResponse();
             recordAggregatedMetrics(bytesRead, recordsRead);
 
             // we move the partition to the end if we received some bytes. This way, it's more likely that partitions
             // for the same topic can remain together (allowing for more efficient serialization).
             if (bytesRead > 0)
                 subscriptions.movePartitionToEnd(partition);
+        }
+    }
+
+    /**
+     * Releases the part of this fetch in the lease of the response. The buffer of the response may then go back to
+     * the pool, but only if all records of this fetch were read and none of them points into the buffer. A fetch
+     * that is dropped before its end, for example after a seek or when its partition is revoked, keeps the buffer
+     * out of the pool, because it is hard to prove that no record handed out points into it.
+     */
+    private void releaseResponse() {
+        ReceiveBufferPool.Lease lease;
+        // Under a lock, so that the part is released only once, whatever thread drains this fetch.
+        synchronized (this) {
+            lease = receiveLease;
+            receiveLease = null;
+        }
+        if (lease != null) {
+            if (!responseReusable)
+                lease.taint();
+            lease.release();
+            // The buffer may now hold another response. A read of these fields by mistake fails here instead of
+            // reading the bytes of that response. A drained fetch returns no records, so nothing reads them.
+            currentBatch = null;
+            lastRecord = null;
         }
     }
 
@@ -198,6 +251,7 @@ public class CompletedFetch {
                     if (currentBatch != null)
                         nextFetchOffset = currentBatch.nextOffset();
                     exhausted = true;
+                    responseReusable = !responseMayBeReferenced;
                     return null;
                 }
 
@@ -223,6 +277,9 @@ public class CompletedFetch {
                     }
                 }
 
+                // Only a compressed batch of the current format is known to copy its records out of the response.
+                if (!(currentBatch instanceof DefaultRecordBatch && currentBatch.isCompressed()))
+                    responseMayBeReferenced = true;
                 records = currentBatch.streamingIterator(decompressionBufferSupplier);
             } else {
                 Record record = records.next();
@@ -302,6 +359,10 @@ public class CompletedFetch {
                 throw new KafkaException("Received exception when fetching the next record from " + partition
                         + ". If needed, please seek past the record to "
                         + "continue consumption.", e);
+        } finally {
+            // An error may hold parts of the record, so the response is not reused after one.
+            if (cachedRecordException != null || corruptLastRecord)
+                responseMayBeReferenced = true;
         }
         return records;
     }
