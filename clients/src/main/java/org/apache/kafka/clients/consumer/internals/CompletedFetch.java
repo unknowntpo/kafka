@@ -29,6 +29,7 @@ import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.apache.kafka.common.message.FetchResponseData;
 import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.common.record.internal.ControlRecordType;
+import org.apache.kafka.common.record.internal.DefaultRecordBatch;
 import org.apache.kafka.common.record.internal.Record;
 import org.apache.kafka.common.record.internal.RecordBatch;
 import org.apache.kafka.common.requests.FetchRequest;
@@ -223,7 +224,11 @@ public class CompletedFetch {
                     }
                 }
 
-                records = currentBatch.streamingIterator(decompressionBufferSupplier);
+                // The records of an uncompressed magic v2 batch are read in place, without a new Record for each one
+                if (currentBatch instanceof DefaultRecordBatch && !currentBatch.isCompressed())
+                    records = ((DefaultRecordBatch) currentBatch).reusingIterator();
+                else
+                    records = currentBatch.streamingIterator(decompressionBufferSupplier);
             } else {
                 Record record = records.next();
                 // skip any records out of range
