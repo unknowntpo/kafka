@@ -22,18 +22,23 @@ import org.apache.kafka.common.IsolationLevel;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.compress.Compression;
 import org.apache.kafka.common.errors.RecordDeserializationException;
+import org.apache.kafka.common.errors.SerializationException;
+import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.header.Headers;
+import org.apache.kafka.common.header.internals.RecordHeader;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.apache.kafka.common.message.FetchResponseData;
 import org.apache.kafka.common.metrics.Metrics;
 import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.common.record.internal.ControlRecordType;
+import org.apache.kafka.common.record.internal.DefaultRecord;
 import org.apache.kafka.common.record.internal.EndTransactionMarker;
 import org.apache.kafka.common.record.internal.MemoryRecords;
 import org.apache.kafka.common.record.internal.MemoryRecordsBuilder;
 import org.apache.kafka.common.record.internal.RecordBatch;
 import org.apache.kafka.common.record.internal.Records;
 import org.apache.kafka.common.record.internal.SimpleRecord;
+import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.UUIDDeserializer;
 import org.apache.kafka.common.serialization.UUIDSerializer;
@@ -44,8 +49,11 @@ import org.apache.kafka.common.utils.internals.BufferSupplier;
 import org.apache.kafka.common.utils.internals.LogContext;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedConstruction;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
@@ -54,6 +62,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mockConstruction;
 
 public class CompletedFetchTest {
 
@@ -211,6 +220,92 @@ public class CompletedFetchTest {
         }
     }
 
+    /**
+     * Records of uncompressed magic v2 batches are read straight from the batch bytes, without a DefaultRecord
+     * for each record.
+     */
+    @Test
+    public void testFetchRecordsDoesNotCreateDefaultRecords() {
+        FetchConfig fetchConfig = newFetchConfig(IsolationLevel.READ_UNCOMMITTED, true);
+        CompletedFetch completedFetch = newCompletedFetch(0, new FetchResponseData.PartitionData()
+                .setRecords(newBatches(0, 2, 5, true)));
+
+        try (Deserializers<byte[], byte[]> deserializers = newByteArrayDeserializers();
+             MockedConstruction<DefaultRecord> defaultRecords = mockConstruction(DefaultRecord.class)) {
+            List<ConsumerRecord<byte[], byte[]>> records = completedFetch.fetchRecords(fetchConfig, deserializers, 100);
+            assertEquals(0, defaultRecords.constructed().size());
+            assertBatchRecords(records, 0, 10, true);
+        }
+    }
+
+    /**
+     * A record that could not be deserialized is tried again by the next call, and the record is still the same
+     * one although the iterator reuses its Record object.
+     */
+    @Test
+    public void testFetchRecordsRetriesTheRecordThatFailedDeserialization() {
+        FetchConfig fetchConfig = newFetchConfig(IsolationLevel.READ_UNCOMMITTED, true);
+        CompletedFetch completedFetch = newCompletedFetch(0, new FetchResponseData.PartitionData()
+                .setRecords(newBatches(0, 2, 5, true)));
+        ByteArrayDeserializer failsOnceAtOffset3 = new ByteArrayDeserializer() {
+            private boolean failed;
+
+            @Override
+            public byte[] deserialize(String topic, byte[] data) {
+                if (!failed && Arrays.equals("value-3".getBytes(), data)) {
+                    failed = true;
+                    throw new SerializationException("cannot deserialize value-3");
+                }
+                return data;
+            }
+        };
+
+        try (Deserializers<byte[], byte[]> deserializers = new Deserializers<>(new ByteArrayDeserializer(), failsOnceAtOffset3, null)) {
+            List<ConsumerRecord<byte[], byte[]>> records = new ArrayList<>(completedFetch.fetchRecords(fetchConfig, deserializers, 100));
+            assertBatchRecords(records, 0, 3, true);
+            records.addAll(completedFetch.fetchRecords(fetchConfig, deserializers, 100));
+            assertBatchRecords(records, 0, 10, true);
+        }
+    }
+
+    private static void assertBatchRecords(List<ConsumerRecord<byte[], byte[]>> records,
+                                           long baseOffset,
+                                           int count,
+                                           boolean withHeaders) {
+        assertEquals(count, records.size());
+        for (int i = 0; i < count; i++) {
+            ConsumerRecord<byte[], byte[]> record = records.get(i);
+            long offset = baseOffset + i;
+            assertEquals(offset, record.offset());
+            assertEquals(offset, record.timestamp());
+            assertArrayEquals(("key-" + offset).getBytes(), record.key());
+            assertArrayEquals(("value-" + offset).getBytes(), record.value());
+            if (withHeaders)
+                assertArrayEquals(("header-" + offset).getBytes(), record.headers().lastHeader("h").value());
+            else
+                assertEquals(0, record.headers().toArray().length);
+        }
+    }
+
+    private Records newBatches(long baseOffset, int batches, int recordsPerBatch, boolean withHeaders) {
+        ByteBuffer buffer = ByteBuffer.allocate(8192);
+        long offset = baseOffset;
+        for (int b = 0; b < batches; b++) {
+            try (MemoryRecordsBuilder builder = MemoryRecords.builder(buffer, Compression.NONE,
+                    TimestampType.CREATE_TIME, offset)) {
+                for (int i = 0; i < recordsPerBatch; i++, offset++) {
+                    Header[] headers = withHeaders
+                            ? new Header[] {new RecordHeader("h", ("header-" + offset).getBytes())}
+                            : new Header[0];
+                    builder.append(offset, ("key-" + offset).getBytes(), ("value-" + offset).getBytes(), headers);
+                }
+                builder.build();
+            }
+        }
+        buffer.flip();
+        return MemoryRecords.readableRecords(buffer);
+    }
+
     private CompletedFetch newCompletedFetch(long fetchOffset,
                                              FetchResponseData.PartitionData partitionData) {
         LogContext logContext = new LogContext();
@@ -231,6 +326,10 @@ public class CompletedFetchTest {
 
     private static Deserializers<UUID, UUID> newUuidDeserializers() {
         return new Deserializers<>(new UUIDDeserializer(), new UUIDDeserializer(), null);
+    }
+
+    private static Deserializers<byte[], byte[]> newByteArrayDeserializers() {
+        return new Deserializers<>(new ByteArrayDeserializer(), new ByteArrayDeserializer(), null);
     }
 
     private static Deserializers<String, String> newStringDeserializers() {

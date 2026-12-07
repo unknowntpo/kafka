@@ -37,6 +37,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -51,11 +52,13 @@ import java.util.stream.Stream;
 import static java.util.stream.Collectors.toList;
 import static org.apache.kafka.common.record.internal.DefaultRecordBatch.RECORDS_COUNT_OFFSET;
 import static org.apache.kafka.common.record.internal.DefaultRecordBatch.RECORDS_OFFSET;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertIterableEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -438,6 +441,118 @@ public class DefaultRecordBatchTest {
             }
             assertThrows(InvalidRecordException.class, iterator::next);
         }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = TimestampType.class, names = {"CREATE_TIME", "LOG_APPEND_TIME"})
+    public void testReusingIteratorReadsTheSameRecordsAsStreamingIterator(TimestampType timestampType) {
+        Header[] headers = {new RecordHeader("k1", "v1".getBytes()), new RecordHeader("k2", null)};
+        MemoryRecords records = MemoryRecords.withIdempotentRecords(RecordBatch.MAGIC_VALUE_V2, 10L,
+                Compression.NONE, 1234L, (short) 1, 100, 7,
+                new SimpleRecord(1L, "a".getBytes(), "1".getBytes()),
+                new SimpleRecord(2L, null, "2".getBytes()),
+                new SimpleRecord(3L, "c".getBytes(), null),
+                new SimpleRecord(4L, new byte[0], new byte[0], headers),
+                new SimpleRecord(5L, "e".getBytes(), "5".getBytes(), headers));
+        DefaultRecordBatch batch = new DefaultRecordBatch(records.buffer());
+        if (timestampType == TimestampType.LOG_APPEND_TIME)
+            batch.setMaxTimestamp(TimestampType.LOG_APPEND_TIME, 99L);
+
+        try (CloseableIterator<Record> expected = batch.streamingIterator(BufferSupplier.NO_CACHING);
+             CloseableIterator<Record> actual = batch.reusingIterator()) {
+            for (int i = 0; i < 5; i++)
+                assertSameRecord(expected.next(), actual.next());
+            assertFalse(actual.hasNext());
+        }
+    }
+
+    @Test
+    public void testReusingIteratorKeepsTheBuffersOfEarlierRecords() {
+        MemoryRecords records = MemoryRecords.withRecords(RecordBatch.MAGIC_VALUE_V2, 0L,
+                Compression.NONE, TimestampType.CREATE_TIME,
+                new SimpleRecord(1L, "a".getBytes(), "1".getBytes(), new Header[] {new RecordHeader("h", "x".getBytes())}),
+                new SimpleRecord(2L, "b".getBytes(), "2".getBytes(), new Header[] {new RecordHeader("h", "y".getBytes())}));
+        DefaultRecordBatch batch = new DefaultRecordBatch(records.buffer());
+
+        try (CloseableIterator<Record> iterator = batch.reusingIterator()) {
+            Record first = iterator.next();
+            ByteBuffer key = first.key();
+            ByteBuffer value = first.value();
+            Header[] headers = first.headers();
+            Record second = iterator.next();
+
+            // the iterator returns one object, but the buffers it gave out for the first record stay the same
+            assertSame(first, second);
+            assertEquals(1L, second.offset());
+            assertEquals(ByteBuffer.wrap("a".getBytes()), key);
+            assertEquals(ByteBuffer.wrap("1".getBytes()), value);
+            assertArrayEquals("x".getBytes(), headers[0].value());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {5, 2})
+    public void testReusingIteratorWithInvalidRecordCount(int invalidCount) {
+        DefaultRecordBatch batch = recordsWithInvalidRecordCount(RecordBatch.MAGIC_VALUE_V2,
+                System.currentTimeMillis(), CompressionType.NONE, invalidCount);
+        try (CloseableIterator<Record> iterator = batch.reusingIterator()) {
+            assertThrows(InvalidRecordException.class, () -> iterator.forEachRemaining(Record::ensureValid));
+        }
+    }
+
+    /**
+     * The reusing iterator has its own code to read a record. Whatever one byte of a record is changed to, it must
+     * read the same record as the streaming iterator does, or fail with the same exception.
+     */
+    @Test
+    public void testReusingIteratorReadsCorruptRecordsLikeStreamingIterator() {
+        MemoryRecords records = MemoryRecords.withRecords(RecordBatch.MAGIC_VALUE_V2, 0L,
+                Compression.NONE, TimestampType.CREATE_TIME,
+                new SimpleRecord(1L, "key".getBytes(), "value".getBytes(), new Header[] {new RecordHeader("h", "x".getBytes())}));
+        byte[] bytes = Utils.toArray(records.buffer());
+
+        for (int position = RECORDS_OFFSET; position < bytes.length; position++) {
+            for (byte corruption : new byte[] {0, 1, 0x7f, (byte) 0x80, (byte) 0xff}) {
+                byte[] corrupted = bytes.clone();
+                corrupted[position] = corruption;
+                DefaultRecordBatch batch = new DefaultRecordBatch(ByteBuffer.wrap(corrupted));
+
+                try (CloseableIterator<Record> expected = batch.streamingIterator(BufferSupplier.NO_CACHING);
+                     CloseableIterator<Record> actual = batch.reusingIterator()) {
+                    Record expectedRecord;
+                    try {
+                        expectedRecord = expected.next();
+                    } catch (InvalidRecordException e) {
+                        InvalidRecordException thrown = assertThrows(InvalidRecordException.class, actual::next);
+                        assertEquals(e.getMessage(), thrown.getMessage());
+                        continue;
+                    }
+                    assertSameRecord(expectedRecord, actual.next());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testReusingIteratorRejectsCompressedBatch() {
+        MemoryRecords records = MemoryRecords.withRecords(RecordBatch.MAGIC_VALUE_V2, 0L,
+                Compression.gzip().build(), TimestampType.CREATE_TIME, new SimpleRecord(1L, "a".getBytes(), "1".getBytes()));
+        DefaultRecordBatch batch = new DefaultRecordBatch(records.buffer());
+        assertThrows(IllegalStateException.class, batch::reusingIterator);
+    }
+
+    private static void assertSameRecord(Record expected, Record actual) {
+        assertEquals(expected.offset(), actual.offset());
+        assertEquals(expected.sequence(), actual.sequence());
+        assertEquals(expected.timestamp(), actual.timestamp());
+        assertEquals(expected.sizeInBytes(), actual.sizeInBytes());
+        assertEquals(expected.hasKey(), actual.hasKey());
+        assertEquals(expected.keySize(), actual.keySize());
+        assertEquals(expected.key(), actual.key());
+        assertEquals(expected.hasValue(), actual.hasValue());
+        assertEquals(expected.valueSize(), actual.valueSize());
+        assertEquals(expected.value(), actual.value());
+        assertArrayEquals(expected.headers(), actual.headers());
     }
 
     @ParameterizedTest
