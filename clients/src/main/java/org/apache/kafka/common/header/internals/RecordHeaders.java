@@ -40,22 +40,26 @@ public class RecordHeaders implements Headers {
     }
 
     public RecordHeaders(Header[] headers) {
-        if (headers != null) {
-            for (Header header : headers) {
-                Objects.requireNonNull(header, "Header cannot be null.");
-                append(header);
-            }
+        if (headers == null) {
+            return;
+        }
+        for (Header header : headers) {
+            Objects.requireNonNull(header, "Header cannot be null.");
+            append(header);
         }
     }
 
     public RecordHeaders(Iterable<Header> headers) {
+        if (headers == null) {
+            return;
+        }
         //Use efficient copy constructor if possible, fallback to iteration otherwise
         if (headers instanceof RecordHeaders) {
             List<Header> other = ((RecordHeaders) headers).headers;
             if (!other.isEmpty()) {
                 this.headers = new ArrayList<>(other);
             }
-        } else if (headers != null) {
+        } else {
             for (Header header : headers) {
                 Objects.requireNonNull(header, "Header cannot be null.");
                 append(header);
