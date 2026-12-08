@@ -21,15 +21,20 @@ import org.apache.kafka.common.header.Headers;
 
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -250,6 +255,94 @@ public class RecordHeadersTest {
         //Ensure new headers are modified
         assertHeader("key", "value2", newHeaders.lastHeader("key"));
         assertEquals(2, getCount(newHeaders));
+    }
+
+    private static Stream<Arguments> emptyHeaders() {
+        RecordHeaders emptied = new RecordHeaders();
+        emptied.add("key", "value".getBytes());
+        emptied.remove("key");
+        return Stream.of(
+            Arguments.of("no-arg", new RecordHeaders()),
+            Arguments.of("null array", new RecordHeaders((Header[]) null)),
+            Arguments.of("empty array", new RecordHeaders(new Header[0])),
+            Arguments.of("null iterable", new RecordHeaders((Iterable<Header>) null)),
+            Arguments.of("empty iterable", new RecordHeaders(List.of())),
+            Arguments.of("copy of empty", new RecordHeaders(new RecordHeaders())),
+            Arguments.of("copy of emptied", new RecordHeaders(emptied)));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("emptyHeaders")
+    public void testReadEmptyHeaders(String name, RecordHeaders headers) {
+        assertNull(headers.lastHeader("key"));
+        assertFalse(headers.headers("key").iterator().hasNext());
+        assertFalse(headers.iterator().hasNext());
+        assertEquals(0, headers.toArray().length);
+        // same as an iterator over headers that have been added: remove() needs a preceding next()
+        assertThrows(IllegalStateException.class, () -> headers.iterator().remove());
+
+        RecordHeaders emptied = new RecordHeaders();
+        emptied.add("key", "value".getBytes());
+        emptied.remove("key");
+        assertEquals(emptied, headers);
+        assertEquals(headers, emptied);
+        assertEquals(emptied.hashCode(), headers.hashCode());
+        assertEquals(emptied.toString(), headers.toString());
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("emptyHeaders")
+    public void testAddToEmptyHeaders(String name, RecordHeaders headers) {
+        RecordHeaders other = new RecordHeaders();
+        RecordHeaders copy = new RecordHeaders(headers);
+        Iterable<Header> headersForKey = headers.headers("key");
+
+        // removing from empty headers is a no-op
+        headers.remove("key");
+        headers.add("key", "value".getBytes());
+        headers.add(new RecordHeader("key", "value2".getBytes()));
+
+        assertHeader("key", "value2", headers.lastHeader("key"));
+        assertEquals(2, getCount(headers));
+        assertEquals(2, headers.toArray().length);
+        // the iterable was created before the headers were added, but reads them when iterated
+        Iterator<Header> iterator = headersForKey.iterator();
+        assertHeader("key", "value", iterator.next());
+        assertHeader("key", "value2", iterator.next());
+        assertFalse(iterator.hasNext());
+
+        // empty headers do not share state with each other
+        assertEquals(0, getCount(other));
+        assertEquals(0, getCount(copy));
+        assertEquals(0, getCount(new RecordHeaders()));
+        copy.add("copy", "value".getBytes());
+        assertNull(headers.lastHeader("copy"));
+        assertEquals(1, getCount(copy));
+
+        Iterator<Header> removing = headers.iterator();
+        removing.next();
+        removing.remove();
+        assertHeader("key", "value2", headers.lastHeader("key"));
+        assertEquals(1, getCount(headers));
+        headers.remove("key");
+        assertEquals(other, headers);
+        assertEquals(other.hashCode(), headers.hashCode());
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("emptyHeaders")
+    public void testReadOnlyEmptyHeaders(String name, RecordHeaders headers) {
+        headers.setReadOnly();
+
+        assertThrows(IllegalStateException.class, () -> headers.add("key", "value".getBytes()));
+        assertThrows(IllegalStateException.class, () -> headers.remove("key"));
+        assertEquals(0, getCount(headers));
+
+        // a copy of read-only headers is writable
+        RecordHeaders copy = new RecordHeaders(headers);
+        copy.add("key", "value".getBytes());
+        assertEquals(1, getCount(copy));
+        assertEquals(0, getCount(headers));
     }
 
     @Test
