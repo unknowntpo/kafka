@@ -97,6 +97,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -144,12 +145,14 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -283,6 +286,214 @@ public class FetchRequestManagerTest {
     }
 
     /**
+     * The buffer of a response goes back to the pool only after every partition of the response was read.
+     */
+    @Test
+    public void testReceiveBufferIsReusedAfterEveryFetchOfTheResponseIsRead() {
+        buildFetcher(4);
+        ReceiveBufferPool pool = new ReceiveBufferPool(64 * 1024 * 1024);
+        try {
+            doReturn(pool).when(networkClientDelegate).receiveBufferPool();
+            assignFromUser(Set.of(tp0, tp1));
+            subscriptions.seek(tp0, 1);
+            subscriptions.seek(tp1, 1);
+            assertEquals(1, sendFetches());
+
+            ByteBuffer response = pool.tryAllocate(ReceiveBufferPool.MIN_POOLED_BYTES);
+            client.prepareResponse(pooledFetchResponse(response));
+            networkClientDelegate.poll(time.timer(0));
+
+            List<ConsumerRecord<byte[], byte[]>> consumed = new ArrayList<>();
+            // the first partition and one record of the second
+            fetchRecordsInto(consumed);
+            assertEquals(4, consumed.size());
+            assertTrue(pool.handedOut(response.array()));
+
+            fetchRecordsInto(consumed);
+            assertEquals(6, consumed.size());
+            assertFalse(pool.handedOut(response.array()));
+
+            ByteBuffer next = pool.tryAllocate(ReceiveBufferPool.MIN_POOLED_BYTES);
+            assertSame(response.array(), next.array());
+            Arrays.fill(next.array(), (byte) 0x7F);
+            for (ConsumerRecord<byte[], byte[]> record : consumed) {
+                assertArrayEquals("key".getBytes(), record.key());
+                assertArrayEquals(("value-" + record.offset()).getBytes(), record.value());
+            }
+        } finally {
+            pool.close();
+        }
+    }
+
+    /**
+     * A partition whose data is thrown away without being read keeps the buffer of the whole response out of the
+     * pool.
+     */
+    @Test
+    public void testReceiveBufferIsNotReusedWhenAFetchIsDiscarded() {
+        buildFetcher(4);
+        ReceiveBufferPool pool = new ReceiveBufferPool(64 * 1024 * 1024);
+        try {
+            doReturn(pool).when(networkClientDelegate).receiveBufferPool();
+            assignFromUser(Set.of(tp0, tp1));
+            subscriptions.seek(tp0, 1);
+            subscriptions.seek(tp1, 1);
+            assertEquals(1, sendFetches());
+
+            ByteBuffer response = pool.tryAllocate(ReceiveBufferPool.MIN_POOLED_BYTES);
+            client.prepareResponse(pooledFetchResponse(response));
+            networkClientDelegate.poll(time.timer(0));
+
+            // the data of tp1 no longer starts at the position, so it is thrown away
+            subscriptions.seek(tp1, 0);
+            List<ConsumerRecord<byte[], byte[]>> consumed = new ArrayList<>();
+            fetchRecordsInto(consumed);
+            fetchRecordsInto(consumed);
+            assertEquals(3, consumed.size());
+            assertFalse(fetcher.hasCompletedFetches());
+            assertTrue(pool.handedOut(response.array()));
+        } finally {
+            pool.close();
+        }
+    }
+
+    /**
+     * A fetch that {@link FetchCollector#initialize(CompletedFetch)} throws away, here because its partition waits
+     * for an offset reset, is removed from the buffer without {@link CompletedFetch#drain()}. Its part of the lease
+     * is never released, so the buffer of the whole response never goes back to the pool and is collected as
+     * without the pool.
+     */
+    @Test
+    public void testReceiveBufferIsNotReusedWhenAFetchIsThrownAwayBeforeItIsRead() {
+        buildFetcher(4);
+        ReceiveBufferPool pool = new ReceiveBufferPool(64 * 1024 * 1024);
+        try {
+            doReturn(pool).when(networkClientDelegate).receiveBufferPool();
+            assignFromUser(Set.of(tp0, tp1));
+            subscriptions.seek(tp0, 1);
+            subscriptions.seek(tp1, 1);
+            assertEquals(1, sendFetches());
+
+            ByteBuffer response = pool.tryAllocate(ReceiveBufferPool.MIN_POOLED_BYTES);
+            client.prepareResponse(pooledFetchResponse(response));
+            networkClientDelegate.poll(time.timer(0));
+
+            CompletedFetch tp0Fetch = fetcher.fetchBuffer.peek();
+            assertEquals(tp0, tp0Fetch.partition);
+            // tp0 no longer has a valid position, so the data of tp0 is thrown away before it is read
+            subscriptions.requestOffsetReset(tp0);
+            List<ConsumerRecord<byte[], byte[]>> consumed = new ArrayList<>();
+            fetchRecordsInto(consumed);
+            fetchRecordsInto(consumed);
+            assertEquals(3, consumed.size());
+            assertFalse(fetcher.hasCompletedFetches());
+
+            assertFalse(tp0Fetch.isConsumed());
+            assertTrue(pool.handedOut(response.array()));
+            assertEquals(0, pool.retainedBytes());
+        } finally {
+            pool.close();
+        }
+    }
+
+    /**
+     * Records of a control batch (a transaction marker) are read by the streaming iterator, which may point into
+     * the response. A response with a marker is therefore never reused, even though control records are not
+     * returned. Without markers, the same response with a skipped aborted batch goes back to the pool.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testReceiveBufferIsNotReusedAfterATransactionMarker(boolean withMarkers) {
+        buildFetcher(AutoOffsetResetStrategy.EARLIEST, new ByteArrayDeserializer(),
+                new ByteArrayDeserializer(), Integer.MAX_VALUE, IsolationLevel.READ_COMMITTED);
+        ReceiveBufferPool pool = new ReceiveBufferPool(64 * 1024 * 1024);
+        try {
+            doReturn(pool).when(networkClientDelegate).receiveBufferPool();
+            // a committed transaction of producer 1, then an aborted transaction of producer 2
+            ByteBuffer buffer = ByteBuffer.allocate(1024);
+            int currentOffset = 0;
+            currentOffset += appendTransactionalRecords(buffer, 1L, currentOffset,
+                    new SimpleRecord(time.milliseconds(), "key".getBytes(), "value-0".getBytes()),
+                    new SimpleRecord(time.milliseconds(), "key".getBytes(), "value-1".getBytes()));
+            if (withMarkers) {
+                commitTransaction(buffer, 1L, currentOffset);
+                currentOffset++;
+            }
+            int abortedOffset = currentOffset;
+            currentOffset += appendTransactionalRecords(buffer, 2L, currentOffset,
+                    new SimpleRecord(time.milliseconds(), "key".getBytes(), "aborted".getBytes()),
+                    new SimpleRecord(time.milliseconds(), "key".getBytes(), "aborted".getBytes()));
+            if (withMarkers)
+                currentOffset += abortTransaction(buffer, 2L, currentOffset);
+            buffer.flip();
+            List<FetchResponseData.AbortedTransaction> abortedTransactions = List.of(
+                    new FetchResponseData.AbortedTransaction().setProducerId(2L).setFirstOffset(abortedOffset));
+
+            assignFromUser(Set.of(tp0));
+            subscriptions.seek(tp0, 0);
+            assertEquals(1, sendFetches());
+            ByteBuffer response = pool.tryAllocate(ReceiveBufferPool.MIN_POOLED_BYTES);
+            client.prepareResponse(pooledFetchResponse(response, MemoryRecords.readableRecords(buffer),
+                    abortedTransactions, tidp0));
+            networkClientDelegate.poll(time.timer(0));
+
+            List<ConsumerRecord<byte[], byte[]>> consumed = new ArrayList<>();
+            fetchRecordsInto(consumed);
+            assertEquals(2, consumed.size());
+            // the fetch was read to its end and drained
+            assertEquals(currentOffset, subscriptions.position(tp0).offset);
+            assertFalse(fetcher.hasCompletedFetches());
+
+            assertEquals(withMarkers, pool.handedOut(response.array()));
+            if (!withMarkers)
+                assertSame(response.array(), overwrite(pool.tryAllocate(ReceiveBufferPool.MIN_POOLED_BYTES)).array());
+            for (int i = 0; i < consumed.size(); i++)
+                assertArrayEquals(("value-" + i).getBytes(), consumed.get(i).value());
+        } finally {
+            pool.close();
+        }
+    }
+
+    private static ByteBuffer overwrite(ByteBuffer buffer) {
+        Arrays.fill(buffer.array(), (byte) 0x7F);
+        return buffer;
+    }
+
+    /**
+     * A response for tp0 and tp1 whose records are in the given buffer, as the network layer would have read them.
+     */
+    private FetchResponse pooledFetchResponse(ByteBuffer response) {
+        return pooledFetchResponse(response, records, List.of(), tidp0, tidp1);
+    }
+
+    /**
+     * A response with a copy of the given records for each of the given partitions. The records are in the given
+     * buffer, as the network layer would have read them.
+     */
+    private FetchResponse pooledFetchResponse(ByteBuffer response,
+                                              MemoryRecords partitionRecords,
+                                              List<FetchResponseData.AbortedTransaction> abortedTransactions,
+                                              TopicIdPartition... tps) {
+        Map<TopicIdPartition, FetchResponseData.PartitionData> partitions = new LinkedHashMap<>();
+        int position = 0;
+        for (TopicIdPartition tp : tps) {
+            ByteBuffer slice = response.duplicate();
+            slice.position(position);
+            slice.put(partitionRecords.buffer().duplicate());
+            slice.limit(slice.position()).position(position);
+            position = slice.limit();
+            partitions.put(tp, new FetchResponseData.PartitionData()
+                    .setPartitionIndex(tp.partition())
+                    .setHighWatermark(100)
+                    .setLastStableOffset(100)
+                    .setLogStartOffset(0)
+                    .setAbortedTransactions(abortedTransactions)
+                    .setRecords(MemoryRecords.readableRecords(slice.slice())));
+        }
+        return FetchResponse.of(Errors.NONE, 0, INVALID_SESSION_ID, new LinkedHashMap<>(partitions), List.of());
+    }
+
+    /**
      * A fetch response that carries no records must still wake up a thread blocked on the fetch buffer.
      */
     @Test
@@ -395,9 +606,12 @@ public class FetchRequestManagerTest {
         assignFromUser(singleton(tp0));
         subscriptions.seek(tp0, 0);
 
-        // Fetch data for tp0, but leave it buffered (unconsumed) so the next prepare() finds every fetchable
-        // partition already buffered. With no in-flight request, maximumTimeToWait is bounded.
-        client.prepareResponse(fullFetchResponse(tidp0, records, Errors.NONE, 100L, 0));
+        // Fetch data for tp0 twice, but leave it buffered (unconsumed) so the next prepare() finds the buffered
+        // data over the prefetch limit. With no in-flight request, maximumTimeToWait is bounded.
+        client.prepareResponse(matchesOffset(tidp0, 0), fullFetchResponse(tidp0, records, Errors.NONE, 100L, 0));
+        assertEquals(1, sendFetches());
+        networkClientDelegate.poll(time.timer(0));
+        client.prepareResponse(matchesOffset(tidp0, 4), fullFetchResponse(tidp0, nextRecords, Errors.NONE, 100L, 0));
         assertEquals(1, sendFetches());
         networkClientDelegate.poll(time.timer(0));
         assertTrue(fetcher.hasCompletedFetches());
@@ -1368,22 +1582,22 @@ public class FetchRequestManagerTest {
         assertEquals(1, recordsToTest.get(0).offset());
         assertEquals(2, recordsToTest.get(1).offset());
 
-        assertEquals(0, sendFetches());
-        networkClientDelegate.poll(time.timer(0));
-        recordsByPartition = fetchRecords();
-        recordsToTest = recordsByPartition.get(tp0);
-        assertEquals(1, recordsToTest.size());
-        assertEquals(4L, subscriptions.position(tp0).offset);
-        assertEquals(3, recordsToTest.get(0).offset());
-
-        assertTrue(sendFetches() > 0);
+        // The record at offset 3 is still buffered, so the fetch at offset 4 is a prefetch. The next poll returns
+        // the buffered record and one record of the prefetched data.
+        assertEquals(1, sendFetches());
         networkClientDelegate.poll(time.timer(0));
         recordsByPartition = fetchRecords();
         recordsToTest = recordsByPartition.get(tp0);
         assertEquals(2, recordsToTest.size());
+        assertEquals(5L, subscriptions.position(tp0).offset);
+        assertEquals(3, recordsToTest.get(0).offset());
+        assertEquals(4, recordsToTest.get(1).offset());
+
+        recordsByPartition = fetchRecords();
+        recordsToTest = recordsByPartition.get(tp0);
+        assertEquals(1, recordsToTest.size());
         assertEquals(6L, subscriptions.position(tp0).offset);
-        assertEquals(4, recordsToTest.get(0).offset());
-        assertEquals(5, recordsToTest.get(1).offset());
+        assertEquals(5, recordsToTest.get(0).offset());
     }
 
     /**
@@ -1634,12 +1848,14 @@ public class FetchRequestManagerTest {
         client.prepareResponse(fullFetchResponse(tidp0, records, Errors.NONE, 100L, 0));
         networkClientDelegate.poll(time.timer(0));
 
+        // Pause tp0 before the next fetch is sent, so that no prefetch is sent for it
+        subscriptions.pause(tp0);
+
         // #2 seek, request, poll, response
         subscriptions.seekUnvalidated(tp1, new ConsumerSubscriptionState.FetchPosition(1, Optional.empty(), metadata.currentLeader(tp1)));
         assertEquals(1, sendFetches());
         client.prepareResponse(fullFetchResponse(tidp1, nextRecords, Errors.NONE, 100L, 0));
 
-        subscriptions.pause(tp0);
         networkClientDelegate.poll(time.timer(0));
 
         fetchedRecords = fetchRecords();
@@ -1666,12 +1882,14 @@ public class FetchRequestManagerTest {
         client.prepareResponse(fullFetchResponse(tidp0, records, Errors.NONE, 100L, 0));
         networkClientDelegate.poll(time.timer(0));
 
+        // Pause tp0 before the next fetch is sent, so that no prefetch is sent for it
+        subscriptions.pause(tp0);
+
         // #2 seek, request, poll, response
         subscriptions.seekUnvalidated(tp1, new ConsumerSubscriptionState.FetchPosition(1, Optional.empty(), metadata.currentLeader(tp1)));
         assertEquals(1, sendFetches());
         client.prepareResponse(fullFetchResponse(tidp1, nextRecords, Errors.NONE, 100L, 0));
 
-        subscriptions.pause(tp0);
         subscriptions.pause(tp1);
 
         networkClientDelegate.poll(time.timer(0));
@@ -2102,13 +2320,15 @@ public class FetchRequestManagerTest {
         subscriptions.assignFromUser(Set.of(tp0, tp1));
         subscriptions.seekUnvalidated(tp1, new ConsumerSubscriptionState.FetchPosition(1, Optional.empty(), metadata.currentLeader(tp1)));
 
-        assertEquals(1, sendFetches());
+        // One fetch for tp1, and one prefetch for tp0, which still has a buffered record. Only tp1 gets a response.
+        assertEquals(2, sendFetches());
         partitions = new HashMap<>();
         partitions.put(tidp1, new FetchResponseData.PartitionData()
                 .setPartitionIndex(tp1.partition())
                 .setErrorCode(Errors.OFFSET_OUT_OF_RANGE.code())
                 .setHighWatermark(100));
-        client.prepareResponse(FetchResponse.of(Errors.NONE, 0, INVALID_SESSION_ID, new LinkedHashMap<>(partitions), List.of()));
+        client.prepareResponseFrom(FetchResponse.of(Errors.NONE, 0, INVALID_SESSION_ID, new LinkedHashMap<>(partitions), List.of()),
+                metadata.currentLeader(tp1).leader.get());
         networkClientDelegate.poll(time.timer(0));
         assertEquals(1, fetchRecords().get(tp0).size());
 
@@ -3714,10 +3934,6 @@ public class FetchRequestManagerTest {
         List<TopicPartition> node1Partitions = partitionsForNode(node1, partitions);
         assertEquals(2, node0Partitions.size());
         assertEquals(2, node1Partitions.size());
-        TopicPartition node0Partition1 = node0Partitions.get(0);
-        TopicPartition node0Partition2 = node0Partitions.get(1);
-        TopicPartition node1Partition1 = node1Partitions.get(0);
-        TopicPartition node1Partition2 = node1Partitions.get(1);
 
         // sendFetches() call #1 should issue requests to node 0 or node 1 since neither has buffered data.
         List<NetworkClientDelegate.UnsentRequest> call1 = fetcher.sendFetches();
@@ -3730,83 +3946,119 @@ public class FetchRequestManagerTest {
         networkClientDelegate.poll(time.timer(0));
 
         assertEquals(4, fetcher.fetchBuffer.bufferedPartitions().size());
-        collectSelectedPartition(node0Partition1, partitions);
-        node0Partitions.remove(node0Partition1);
-        assertEquals(3, fetcher.fetchBuffer.bufferedPartitions().size());
 
-        // sendFetches() call #2 shouldn't issue requests to either node 0 or node 1 since they both have buffered data.
+        // sendFetches() call #2 should issue a prefetch to both nodes, because the buffered data of each node is
+        // not over its prefetch limit. A prefetch continues after the buffered data, not at the consumed position.
         List<NetworkClientDelegate.UnsentRequest> call2 = fetcher.sendFetches();
-        assertEquals(0, call2.size());
+        assertEquals(2, call2.size());
+        assertEquals(partitions, partitionsRequested(call2));
+        assertEquals(new HashSet<>(nodes), nodesRequested(call2));
+        assertEquals(Set.of(10L), fetchOffsetsRequested(call2));
+        partitions.forEach(tp -> assertEquals(0L, subscriptions.position(tp).offset));
 
+        prepareFetchResponses(node0, node0Partitions, 10);
+        prepareFetchResponses(node1, node1Partitions, 10);
         networkClientDelegate.poll(time.timer(0));
-        collectSelectedPartition(node1Partition1, partitions);
-        node1Partitions.remove(node1Partition1);
-        assertEquals(2, fetcher.fetchBuffer.bufferedPartitions().size());
 
-        // sendFetches() call #3 shouldn't issue requests to either node 0 or node 1 since they both have buffered data.
+        // sendFetches() call #3 shouldn't issue requests to either node 0 or node 1 since the buffered data of both
+        // is now over the prefetch limit.
         List<NetworkClientDelegate.UnsentRequest> call3 = fetcher.sendFetches();
         assertEquals(0, call3.size());
 
-        networkClientDelegate.poll(time.timer(0));
-        collectSelectedPartition(node0Partition2, partitions);
-        node0Partitions.remove(node0Partition2);
-        assertEquals(1, fetcher.fetchBuffer.bufferedPartitions().size());
+        // Collect all the records. Each partition returns the data of both responses, in order.
+        Map<TopicPartition, List<ConsumerRecord<byte[], byte[]>>> fetchedRecords = fetchRecords();
+        assertEquals(partitions, fetchedRecords.keySet());
+        fetchedRecords.forEach((tp, partitionRecords) -> {
+            assertEquals(20, partitionRecords.size());
+            for (int i = 0; i < 20; i++)
+                assertEquals(i, partitionRecords.get(i).offset());
+            assertEquals(20L, subscriptions.position(tp).offset);
+        });
+        assertEquals(0, fetcher.fetchBuffer.bufferedPartitions().size());
 
-        // Validate that all of node 0's partitions have all been collected.
-        assertTrue(node0Partitions.isEmpty());
-
-        // Reset the list of partitions for node 0 so the next fetch pass requests data.
-        node0Partitions = partitionsForNode(node0, partitions);
-
-        // sendFetches() call #4 should issue a request to node 0 since its buffered data was collected.
+        // sendFetches() call #4 should issue a request to nodes 0 and 1 since its buffered data was collected.
         List<NetworkClientDelegate.UnsentRequest> call4 = fetcher.sendFetches();
-        assertEquals(1, call4.size());
-        assertEquals(Set.of(node0Partition1, node0Partition2), partitionsRequested(call4));
-        assertEquals(Set.of(node0), nodesRequested(call4));
+        assertEquals(2, call4.size());
+        assertEquals(partitions, partitionsRequested(call4));
+        assertEquals(new HashSet<>(nodes), nodesRequested(call4));
+        assertEquals(Set.of(20L), fetchOffsetsRequested(call4));
+    }
 
-        prepareFetchResponses(node0, node0Partitions, 10);
+    @Test
+    public void testPauseWithPrefetchedData() {
+        buildFetcher();
+
+        assignFromUser(singleton(tp0));
+        subscriptions.seek(tp0, 1);
+
+        // Buffer the records at offsets 1 to 3, and the prefetched records at offsets 4 and 5.
+        client.prepareResponse(matchesOffset(tidp0, 1), fullFetchResponse(tidp0, records, Errors.NONE, 100L, 0));
+        assertEquals(1, sendFetches());
+        networkClientDelegate.poll(time.timer(0));
+        client.prepareResponse(matchesOffset(tidp0, 4), fullFetchResponse(tidp0, nextRecords, Errors.NONE, 100L, 0));
+        assertEquals(1, sendFetches());
         networkClientDelegate.poll(time.timer(0));
 
-        collectSelectedPartition(node1Partition2, partitions);
-        node1Partitions.remove(node1Partition2);
-        assertEquals(2, fetcher.fetchBuffer.bufferedPartitions().size());
+        subscriptions.pause(tp0);
+        assertEmptyFetch("Should not return records for a paused partition");
+        assertEquals(0, sendFetches());
 
-        // Node 1's partitions have likewise all been collected, so validate that.
-        assertTrue(node1Partitions.isEmpty());
+        // After the resume, every record is returned once and in order. The prefetched records were thrown away
+        // during the pause, so they are fetched again.
+        subscriptions.resume(tp0);
+        assertEquals(0, sendFetches());
+        Map<TopicPartition, List<ConsumerRecord<byte[], byte[]>>> recordsByPartition = fetchRecords();
+        List<ConsumerRecord<byte[], byte[]>> recordsToTest = recordsByPartition.get(tp0);
+        assertEquals(3, recordsToTest.size());
+        assertEquals(1, recordsToTest.get(0).offset());
+        assertEquals(3, recordsToTest.get(2).offset());
+        assertEquals(4L, subscriptions.position(tp0).offset);
 
-        // Again, reset the list of partitions, this time for node 1, so the next fetch pass requests data.
-        node1Partitions = partitionsForNode(node1, partitions);
-
-        // sendFetches() call #5 should issue a request to node 1 since its buffered data was collected.
-        List<NetworkClientDelegate.UnsentRequest> call5 = fetcher.sendFetches();
-        assertEquals(1, call5.size());
-        assertEquals(Set.of(node1Partition1, node1Partition2), partitionsRequested(call5));
-        assertEquals(Set.of(node1), nodesRequested(call5));
-
-        prepareFetchResponses(node1, node1Partitions, 10);
+        client.prepareResponse(matchesOffset(tidp0, 4), fullFetchResponse(tidp0, nextRecords, Errors.NONE, 100L, 0));
+        assertEquals(1, sendFetches());
         networkClientDelegate.poll(time.timer(0));
-        assertEquals(4, fetcher.fetchBuffer.bufferedPartitions().size());
+        recordsByPartition = fetchRecords();
+        recordsToTest = recordsByPartition.get(tp0);
+        assertEquals(2, recordsToTest.size());
+        assertEquals(4, recordsToTest.get(0).offset());
+        assertEquals(5, recordsToTest.get(1).offset());
+        assertEquals(6L, subscriptions.position(tp0).offset);
+    }
 
-        // Collect all the records and make sure they include all the partitions, and validate that there is no data
-        // remaining in the fetch buffer.
-        assertEquals(partitions, fetchRecords().keySet());
-        assertEquals(0, fetcher.fetchBuffer.bufferedPartitions().size());
+    @Test
+    public void testPrefetchStopsAfterSeek() {
+        buildFetcher();
 
-        // sendFetches() call #6 should issue a request to nodes 0 and 1 since its buffered data was collected.
-        List<NetworkClientDelegate.UnsentRequest> call6 = fetcher.sendFetches();
-        assertEquals(2, call6.size());
-        assertEquals(partitions, partitionsRequested(call6));
-        assertEquals(new HashSet<>(nodes), nodesRequested(call6));
+        assignFromUser(singleton(tp0));
+        subscriptions.seek(tp0, 1);
 
-        prepareFetchResponses(node0, node0Partitions, 20);
-        prepareFetchResponses(node1, node1Partitions, 20);
+        // Buffer the records at offsets 1 to 3, and send a prefetch at offset 4.
+        client.prepareResponse(matchesOffset(tidp0, 1), fullFetchResponse(tidp0, records, Errors.NONE, 100L, 0));
+        assertEquals(1, sendFetches());
         networkClientDelegate.poll(time.timer(0));
-        assertEquals(4, fetcher.fetchBuffer.bufferedPartitions().size());
+        assertEquals(1, sendFetches());
 
-        // Just for completeness, collect all the records and make sure they include all the partitions, and validate
-        // that there is no data remaining in the fetch buffer.
-        assertEquals(partitions, fetchRecords().keySet());
-        assertEquals(0, fetcher.fetchBuffer.bufferedPartitions().size());
+        // The seek makes the buffered data stale. The application finds this when it tries to collect the data.
+        subscriptions.seekUnvalidated(tp0, new ConsumerSubscriptionState.FetchPosition(10, Optional.empty(), metadata.currentLeader(tp0)));
+        assertEmptyFetch("Should not return records that were fetched before the seek");
+
+        // The response to the prefetch is stale too. No fetch may continue after it.
+        client.prepareResponse(matchesOffset(tidp0, 4), fullFetchResponse(tidp0, nextRecords, Errors.NONE, 100L, 0));
+        networkClientDelegate.poll(time.timer(0));
+        assertTrue(fetcher.hasCompletedFetches());
+        assertEquals(0, sendFetches());
+        assertEmptyFetch("Should not return records that were fetched before the seek");
+
+        // When no stale data is left, the next fetch starts at the new position.
+        client.prepareResponse(matchesOffset(tidp0, 10), fullFetchResponse(tidp0, buildRecords(10L, 2, 10), Errors.NONE, 100L, 0));
+        assertEquals(1, sendFetches());
+        networkClientDelegate.poll(time.timer(0));
+        Map<TopicPartition, List<ConsumerRecord<byte[], byte[]>>> recordsByPartition = fetchRecords();
+        List<ConsumerRecord<byte[], byte[]>> recordsAfterSeek = recordsByPartition.get(tp0);
+        assertEquals(2, recordsAfterSeek.size());
+        assertEquals(10, recordsAfterSeek.get(0).offset());
+        assertEquals(11, recordsAfterSeek.get(1).offset());
+        assertEquals(12L, subscriptions.position(tp0).offset);
     }
 
     @Test
@@ -3869,11 +4121,11 @@ public class FetchRequestManagerTest {
 
         // sendFetches() call #2 should issue a request to node 0 because the first partition in node 0 was collected
         // (and its buffer removed) and the second partition for node 0 was unassigned. As a result, there are now no
-        // *assigned* partitions for node 0 that are buffered.
+        // *assigned* partitions for node 0 that are buffered. The request to node 1 is a prefetch.
         List<NetworkClientDelegate.UnsentRequest> call2 = fetcher.sendFetches();
-        assertEquals(1, call2.size());
-        assertEquals(Set.of(node0Partition1), partitionsRequested(call2));
-        assertEquals(Set.of(node0), nodesRequested(call2));
+        assertEquals(2, call2.size());
+        assertEquals(Set.of(node0Partition1, node1Partition1, node1Partition2), partitionsRequested(call2));
+        assertEquals(Set.of(node0, node1), nodesRequested(call2));
     }
 
     @Test
@@ -4129,6 +4381,21 @@ public class FetchRequestManagerTest {
             .map(FetchRequest.Builder::fetchData)
             .map(Map::keySet)
             .flatMap(Set::stream)
+            .collect(Collectors.toSet());
+    }
+
+    /**
+     * Returns the unique set of fetch offsets that were included in the given requests.
+     */
+    private Set<Long> fetchOffsetsRequested(List<NetworkClientDelegate.UnsentRequest> requests) {
+        return requests.stream()
+            .map(NetworkClientDelegate.UnsentRequest::requestBuilder)
+            .filter(FetchRequest.Builder.class::isInstance)
+            .map(FetchRequest.Builder.class::cast)
+            .map(FetchRequest.Builder::fetchData)
+            .map(Map::values)
+            .flatMap(Collection::stream)
+            .map(partitionData -> partitionData.fetchOffset)
             .collect(Collectors.toSet());
     }
 

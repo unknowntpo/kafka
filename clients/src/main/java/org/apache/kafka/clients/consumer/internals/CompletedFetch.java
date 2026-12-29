@@ -27,10 +27,13 @@ import org.apache.kafka.common.errors.SerializationException;
 import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.apache.kafka.common.message.FetchResponseData;
+import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.common.record.internal.ControlRecordType;
+import org.apache.kafka.common.record.internal.DefaultRecordBatch;
 import org.apache.kafka.common.record.internal.Record;
 import org.apache.kafka.common.record.internal.RecordBatch;
+import org.apache.kafka.common.record.internal.Records;
 import org.apache.kafka.common.requests.FetchRequest;
 import org.apache.kafka.common.requests.FetchResponse;
 import org.apache.kafka.common.serialization.Deserializer;
@@ -74,6 +77,10 @@ public class CompletedFetch {
     private RecordBatch currentBatch;
     private Record lastRecord;
     private CloseableIterator<Record> records;
+    // True if the records of magic v2 batches may be read into one reused Record, see fetchRecords
+    private boolean reuseRecords;
+    // The array that compressed batches of this fetch are decompressed into, when nothing points into it any more
+    private byte[] decompressionArray;
     private Exception cachedRecordException = null;
     private boolean corruptLastRecord = false;
     private long nextFetchOffset;
@@ -81,6 +88,27 @@ public class CompletedFetch {
     private volatile boolean isConsumed = false;
     private boolean exhausted = false;
     private boolean initialized = false;
+
+    // The buffer of the response may go back to the pool only if no object that outlives this fetch points into
+    // it: no record, header or exception that was handed out. Records decoded by the reusing iterator keep
+    // copies of their key and value, but their headers point into the records. Records of the streaming iterator
+    // may point into the response with their key, value and headers.
+    //
+    // True once something that was handed out may point into the bytes of the response. Only the thread that
+    // reads the records uses it.
+    private boolean responseMayBeReferenced;
+    // True once all records were read and nothing that was handed out points into the response. It is set by
+    // the thread that reads the records and read by the thread that drains this fetch.
+    private volatile boolean responseReusable;
+    // Gives the buffer of the response back to the pool. Null if the response is not from a pool.
+    private ReceiveBufferPool.Lease receiveLease;
+
+    /** The offset right after the last batch of this response. A prefetch for this partition continues here. */
+    final long prefetchOffset;
+    /** The size of the records of this response. It counts against the prefetch limit while they are buffered. */
+    final int sizeInBytes;
+    /** True if the next fetch for this partition may be sent before this response has been consumed. */
+    final boolean prefetchEligible;
 
     CompletedFetch(Logger log,
                    ConsumerSubscriptionState subscriptions,
@@ -100,6 +128,25 @@ public class CompletedFetch {
         this.lastEpoch = Optional.empty();
         this.abortedProducerIds = new HashSet<>();
         this.abortedTransactions = abortedTransactions(partitionData);
+
+        Records fetchedRecords = FetchResponse.recordsOrFail(partitionData);
+        long endOffset = fetchOffset;
+        boolean scanned = true;
+        try {
+            for (RecordBatch batch : fetchedRecords.batches())
+                endOffset = batch.nextOffset();
+        } catch (RuntimeException e) {
+            // Invalid data must be reported to the application when it is consumed, so it is not raised here.
+            // No prefetch is sent past data that cannot be scanned.
+            scanned = false;
+        }
+        this.prefetchOffset = endOffset;
+        this.sizeInBytes = fetchedRecords.sizeInBytes();
+        this.prefetchEligible = scanned
+                && partitionData.errorCode() == Errors.NONE.code()
+                && endOffset > fetchOffset
+                && !FetchResponse.isPreferredReplica(partitionData)
+                && !FetchResponse.isDivergingEpoch(partitionData);
     }
 
     long nextFetchOffset() {
@@ -126,6 +173,19 @@ public class CompletedFetch {
         return exhausted;
     }
 
+    /**
+     * Makes this fetch one part of the response that the lease tracks. Call it before the fetch is shared with
+     * other threads. {@link #drain()} releases the part.
+     *
+     * @param responseBytes the bytes of the records of this fetch, which are part of the response
+     */
+    void receiveLease(ReceiveBufferPool.Lease lease, ByteBuffer responseBytes) {
+        lease.attach(responseBytes);
+        synchronized (this) {
+            this.receiveLease = lease;
+        }
+    }
+
 
     /**
      * After each partition is parsed, we update the current metric totals with the total bytes
@@ -146,12 +206,37 @@ public class CompletedFetch {
             maybeCloseRecordStream();
             cachedRecordException = null;
             this.isConsumed = true;
+            releaseResponse();
             recordAggregatedMetrics(bytesRead, recordsRead);
 
             // we move the partition to the end if we received some bytes. This way, it's more likely that partitions
             // for the same topic can remain together (allowing for more efficient serialization).
             if (bytesRead > 0)
                 subscriptions.movePartitionToEnd(partition);
+        }
+    }
+
+    /**
+     * Releases the part of this fetch in the lease of the response. The buffer of the response may then go back to
+     * the pool, but only if all records of this fetch were read and none of them points into the buffer. A fetch
+     * that is dropped before its end, for example after a seek or when its partition is revoked, keeps the buffer
+     * out of the pool, because it is hard to prove that no record handed out points into it.
+     */
+    private void releaseResponse() {
+        ReceiveBufferPool.Lease lease;
+        // Under a lock, so that the part is released only once, whatever thread drains this fetch.
+        synchronized (this) {
+            lease = receiveLease;
+            receiveLease = null;
+        }
+        if (lease != null) {
+            if (!responseReusable)
+                lease.taint();
+            lease.release();
+            // The buffer may now hold another response. A read of these fields by mistake fails here instead of
+            // reading the bytes of that response. A drained fetch returns no records, so nothing reads them.
+            currentBatch = null;
+            lastRecord = null;
         }
     }
 
@@ -179,6 +264,16 @@ public class CompletedFetch {
 
     private void maybeCloseRecordStream() {
         if (records != null) {
+            if (records instanceof DefaultRecordBatch.ReusingRecordIterator) {
+                // The records handed out keep only copies of their key and value, but their headers point into
+                // the decompression array, so it is used again only if no record had headers.
+                DefaultRecordBatch.ReusingRecordIterator iterator = (DefaultRecordBatch.ReusingRecordIterator) records;
+                if (iterator.decompressionArray() != null)
+                    decompressionArray = iterator.readHeaders() ? null : iterator.decompressionArray();
+                // Without compression, the headers point into the response itself.
+                else if (iterator.readHeaders())
+                    responseMayBeReferenced = true;
+            }
             records.close();
             records = null;
         }
@@ -198,6 +293,7 @@ public class CompletedFetch {
                     if (currentBatch != null)
                         nextFetchOffset = currentBatch.nextOffset();
                     exhausted = true;
+                    responseReusable = !responseMayBeReferenced;
                     return null;
                 }
 
@@ -223,7 +319,16 @@ public class CompletedFetch {
                     }
                 }
 
-                records = currentBatch.streamingIterator(decompressionBufferSupplier);
+                // For magic v2 data batches, read the records without creating any object for each record
+                if (reuseRecords && currentBatch instanceof DefaultRecordBatch && !currentBatch.isControlBatch()) {
+                    records = ((DefaultRecordBatch) currentBatch).reusingIterator(decompressionBufferSupplier, decompressionArray);
+                    // the iterator owns the array until it is closed
+                    decompressionArray = null;
+                } else {
+                    // The records of this iterator, and their headers, may point into the response.
+                    responseMayBeReferenced = true;
+                    records = currentBatch.streamingIterator(decompressionBufferSupplier);
+                }
             } else {
                 Record record = records.next();
                 // skip any records out of range
@@ -267,6 +372,9 @@ public class CompletedFetch {
             return Collections.emptyList();
 
         List<ConsumerRecord<K, V>> records = new ArrayList<>();
+        // The reused Record gives out buffers that are valid only until the next record. Only deserializers that
+        // do not keep these buffers can use it.
+        reuseRecords = deserializers.simple();
 
         try {
             for (int i = 0; i < maxRecords; i++) {
@@ -281,9 +389,9 @@ public class CompletedFetch {
                 if (lastRecord == null)
                     break;
 
-                Optional<Integer> leaderEpoch = maybeLeaderEpoch(currentBatch.partitionLeaderEpoch());
+                // lastEpoch is the leader epoch of the current batch, so all its records can share it
                 TimestampType timestampType = currentBatch.timestampType();
-                ConsumerRecord<K, V> record = parseRecord(deserializers, partition, leaderEpoch, timestampType, lastRecord);
+                ConsumerRecord<K, V> record = parseRecord(deserializers, partition, lastEpoch, timestampType, lastRecord);
                 records.add(record);
                 recordsRead++;
                 bytesRead += lastRecord.sizeInBytes();
@@ -302,6 +410,10 @@ public class CompletedFetch {
                 throw new KafkaException("Received exception when fetching the next record from " + partition
                         + ". If needed, please seek past the record to "
                         + "continue consumption.", e);
+        } finally {
+            // An error may hold parts of the record, so the response is not reused after one.
+            if (cachedRecordException != null || corruptLastRecord)
+                responseMayBeReferenced = true;
         }
         return records;
     }
@@ -344,9 +456,20 @@ public class CompletedFetch {
                                                                                     Record record,
                                                                                     RuntimeException e,
                                                                                     Headers headers) {
-        return new RecordDeserializationException(origin, partition, record.offset(), record.timestamp(), timestampType, record.key(), record.value(), headers,
+        // copies, because the buffers of a reused Record change with the next record
+        return new RecordDeserializationException(origin, partition, record.offset(), record.timestamp(), timestampType,
+                copyOf(record.key()), copyOf(record.value()), headers,
                 "Error deserializing " + origin.name() + " for partition " + partition + " at offset " + record.offset()
                         + ". If needed, please seek past the record to continue consumption.", e);
+    }
+
+    private static ByteBuffer copyOf(ByteBuffer buffer) {
+        if (buffer == null)
+            return null;
+        ByteBuffer copy = ByteBuffer.allocate(buffer.remaining());
+        copy.put(buffer.duplicate());
+        copy.flip();
+        return copy;
     }
 
     private Optional<Integer> maybeLeaderEpoch(int leaderEpoch) {
