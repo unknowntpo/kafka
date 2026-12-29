@@ -144,6 +144,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -312,7 +313,6 @@ public class FetchRequestManagerTest {
 
             fetchRecordsInto(consumed);
             assertEquals(6, consumed.size());
-            assertEquals(!compressed, pool.handedOut(response.array()));
 
             ByteBuffer next = pool.tryAllocate(ReceiveBufferPool.MIN_POOLED_BYTES);
             assertEquals(compressed, response.array() == next.array());
@@ -352,7 +352,7 @@ public class FetchRequestManagerTest {
             fetchRecordsInto(consumed);
             assertEquals(3, consumed.size());
             assertFalse(fetcher.hasCompletedFetches());
-            assertTrue(pool.handedOut(response.array()));
+            assertNotSame(response.array(), pool.tryAllocate(ReceiveBufferPool.MIN_POOLED_BYTES).array());
         } finally {
             pool.close();
         }
