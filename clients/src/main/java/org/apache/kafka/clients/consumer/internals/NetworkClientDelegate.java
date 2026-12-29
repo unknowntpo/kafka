@@ -522,7 +522,7 @@ public class NetworkClientDelegate implements AutoCloseable {
                                                            final BackgroundEventHandler backgroundEventHandler,
                                                            final boolean notifyMetadataErrorsViaErrorQueue,
                                                            final AsyncConsumerMetrics asyncConsumerMetrics) {
-        return supplier(time, logContext, metadata, config, apiVersions, metrics, throttleTimeSensor,
+        return supplier(time, logContext, metadata, config, apiVersions, clientInstanceId, metrics, throttleTimeSensor,
                 clientTelemetrySender, backgroundEventHandler, notifyMetadataErrorsViaErrorQueue, asyncConsumerMetrics,
                 false);
     }
@@ -539,6 +539,7 @@ public class NetworkClientDelegate implements AutoCloseable {
                                                            final Metadata metadata,
                                                            final ConsumerConfig config,
                                                            final ApiVersions apiVersions,
+                                                           final Uuid clientInstanceId,
                                                            final Metrics metrics,
                                                            final Sensor throttleTimeSensor,
                                                            final ClientTelemetrySender clientTelemetrySender,
@@ -552,6 +553,7 @@ public class NetworkClientDelegate implements AutoCloseable {
                 ReceiveBufferPool receiveBufferPool = reuseReceiveBuffers ? ReceiveBufferPool.forConsumer() : null;
                 KafkaClient client = ClientUtils.createNetworkClient(config,
                         config.getList(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG),
+                        config.getString(ConsumerConfig.CLIENT_ID_CONFIG),
                         clientInstanceId,
                         metrics,
                         CONSUMER_METRIC_GROUP_PREFIX,

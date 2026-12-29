@@ -278,9 +278,9 @@ public final class ClientUtils {
                                                     HostResolver hostResolver,
                                                     Sensor throttleTimeSensor,
                                                     ClientTelemetrySender clientTelemetrySender) {
-        return createNetworkClient(config, bootstrapServers, clientId, metrics, metricsGroupPrefix, logContext,
-                apiVersions, time, maxInFlightRequestsPerConnection, requestTimeoutMs, metadata, metadataUpdater,
-                hostResolver, throttleTimeSensor, clientTelemetrySender, MemoryPool.NONE);
+        return createNetworkClient(config, bootstrapServers, clientId, clientInstanceId, metrics, metricsGroupPrefix,
+                logContext, apiVersions, time, maxInFlightRequestsPerConnection, requestTimeoutMs, metadata,
+                metadataUpdater, hostResolver, throttleTimeSensor, clientTelemetrySender, MemoryPool.NONE);
     }
 
     /**
@@ -289,6 +289,7 @@ public final class ClientUtils {
     public static NetworkClient createNetworkClient(AbstractConfig config,
                                                     List<String> bootstrapServers,
                                                     String clientId,
+                                                    Uuid clientInstanceId,
                                                     Metrics metrics,
                                                     String metricsGroupPrefix,
                                                     LogContext logContext,

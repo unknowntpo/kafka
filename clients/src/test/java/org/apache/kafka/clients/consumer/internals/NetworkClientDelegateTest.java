@@ -26,6 +26,7 @@ import org.apache.kafka.clients.consumer.internals.events.BackgroundEventHandler
 import org.apache.kafka.clients.consumer.internals.events.ErrorEvent;
 import org.apache.kafka.clients.consumer.internals.metrics.AsyncConsumerMetrics;
 import org.apache.kafka.common.Node;
+import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.errors.AuthenticationException;
 import org.apache.kafka.common.errors.BootstrapResolutionException;
 import org.apache.kafka.common.errors.DisconnectException;
@@ -383,7 +384,8 @@ public class NetworkClientDelegateTest {
         try (Metrics metrics = new Metrics(time)) {
             for (boolean reuseReceiveBuffers : List.of(true, false)) {
                 NetworkClientDelegate delegate = NetworkClientDelegate.supplier(time, new LogContext(), metadata,
-                        consumerConfig(), new ApiVersions(), metrics, metrics.sensor("throttle-" + reuseReceiveBuffers),
+                        consumerConfig(), new ApiVersions(), Uuid.randomUuid(), metrics,
+                        metrics.sensor("throttle-" + reuseReceiveBuffers),
                         null, backgroundEventHandler, false, mock(AsyncConsumerMetrics.class), reuseReceiveBuffers).get();
                 try {
                     assertEquals(reuseReceiveBuffers, delegate.receiveBufferPool() != null);
