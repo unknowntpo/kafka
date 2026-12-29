@@ -43,4 +43,12 @@ public class NetworkClientDelegateInstanceIdCapture {
                 any(), any(), any(), anyBoolean(), any()),
             consumerFactory);
     }
+
+    /** The same for a consumer that says whether to reuse the receive buffers of fetch responses. */
+    public static void assertGeneratedWithReceiveBuffers(Supplier<? extends AutoCloseable> consumerFactory) {
+        ClientInstanceIdCapture.assertGenerated(NetworkClientDelegate.class,
+            captor -> () -> NetworkClientDelegate.supplier(any(), any(), any(), any(), any(), captor.capture(), any(),
+                any(), any(), any(), anyBoolean(), any(), anyBoolean()),
+            consumerFactory);
+    }
 }

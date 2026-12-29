@@ -4762,7 +4762,7 @@ public void testPollIdleRatio(GroupProtocol groupProtocol) {
     @Test
     public void testAsyncConsumerPassesTheClientInstanceIdToTheNetworkClient() {
         Map<String, Object> configs = clientInstanceIdConfigs(GroupProtocol.CONSUMER);
-        NetworkClientDelegateInstanceIdCapture.assertGenerated(
+        NetworkClientDelegateInstanceIdCapture.assertGeneratedWithReceiveBuffers(
             () -> new KafkaConsumer<>(configs, new StringDeserializer(), new StringDeserializer()));
     }
 }
