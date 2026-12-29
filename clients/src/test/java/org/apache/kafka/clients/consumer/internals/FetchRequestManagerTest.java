@@ -144,6 +144,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -351,7 +352,7 @@ public class FetchRequestManagerTest {
             fetchRecordsInto(consumed);
             assertEquals(3, consumed.size());
             assertFalse(fetcher.hasCompletedFetches());
-            assertTrue(pool.handedOut(response.array()));
+            assertNotSame(response.array(), pool.tryAllocate(ReceiveBufferPool.MIN_POOLED_BYTES).array());
         } finally {
             pool.close();
         }
@@ -444,9 +445,8 @@ public class FetchRequestManagerTest {
             assertEquals(currentOffset, subscriptions.position(tp0).offset);
             assertFalse(fetcher.hasCompletedFetches());
 
-            assertEquals(withMarkers, pool.handedOut(response.array()));
-            if (!withMarkers)
-                assertSame(response.array(), overwrite(pool.tryAllocate(ReceiveBufferPool.MIN_POOLED_BYTES)).array());
+            ByteBuffer next = overwrite(pool.tryAllocate(ReceiveBufferPool.MIN_POOLED_BYTES));
+            assertEquals(!withMarkers, response.array() == next.array());
             for (int i = 0; i < consumed.size(); i++)
                 assertArrayEquals(("value-" + i).getBytes(), consumed.get(i).value());
         } finally {

@@ -245,8 +245,24 @@ public class ReceiveBufferPoolTest {
         lease.taint();
         lease.release();
         lease.release();
-        assertTrue(pool.handedOut(response.array()));
         assertNotSame(response.array(), pool.tryAllocate(SIZE).array());
+    }
+
+    /**
+     * The garbage collector frees a large array late while the pool still tracks it, so the pool forgets an array
+     * that it will never use again.
+     */
+    @Test
+    public void testTaintedArrayIsForgottenAfterTheLastPart() {
+        ByteBuffer response = pool.tryAllocate(SIZE);
+        ReceiveBufferPool.Lease lease = new ReceiveBufferPool.Lease(pool);
+        lease.attach(response.duplicate());
+        lease.taint();
+        lease.release();   // the creator
+        assertTrue(pool.handedOut(response.array()));
+
+        lease.release();   // the only part
+        assertFalse(pool.handedOut(response.array()));
     }
 
     @Test
@@ -332,7 +348,6 @@ public class ReceiveBufferPoolTest {
         List<ConsumerRecord<byte[], byte[]>> records = fetchAll(fetch, new ByteArrayDeserializer(), new ByteArrayDeserializer());
         fetch.drain();
 
-        assertTrue(pool.handedOut(response.array()));
         assertNotSame(response.array(), overwrite(pool.tryAllocate(SIZE)).array());
         assertRecords(records, false);
     }
@@ -348,7 +363,6 @@ public class ReceiveBufferPoolTest {
         // a drained fetch returns no records and does not touch the batch or the record it was reading
         assertEquals(List.of(), fetch.fetchRecords(fetchConfig(), deserializers, 2));
 
-        assertTrue(pool.handedOut(response.array()));
         assertNotSame(response.array(), overwrite(pool.tryAllocate(SIZE)).array());
     }
 
@@ -358,7 +372,7 @@ public class ReceiveBufferPoolTest {
         CompletedFetch fetch = newCompletedFetch(response, RecordBatch.CURRENT_MAGIC_VALUE, Compression.NONE, false);
         fetch.drain();
 
-        assertTrue(pool.handedOut(response.array()));
+        assertNotSame(response.array(), pool.tryAllocate(SIZE).array());
     }
 
     @Test
@@ -370,7 +384,7 @@ public class ReceiveBufferPoolTest {
             fetchBuffer.retainAll(Set.of());
         }
         assertTrue(fetch.isConsumed());
-        assertTrue(pool.handedOut(response.array()));
+        assertNotSame(response.array(), pool.tryAllocate(SIZE).array());
     }
 
     /**
@@ -387,7 +401,6 @@ public class ReceiveBufferPoolTest {
                 () -> fetch.fetchRecords(fetchConfig(), deserializers, 2));
         fetch.drain();   // what a seek past the record does
 
-        assertTrue(pool.handedOut(response.array()));
         assertNotSame(response.array(), overwrite(pool.tryAllocate(SIZE)).array());
         assertArrayEquals("key-0".getBytes(), Utils.toArray(error.keyBuffer()));
         assertArrayEquals("value-0".getBytes(), Utils.toArray(error.valueBuffer()));
@@ -405,7 +418,7 @@ public class ReceiveBufferPoolTest {
         assertThrows(KafkaException.class, () -> fetch.fetchRecords(fetchConfig(), deserializers, 2));
         fetch.drain();
 
-        assertTrue(pool.handedOut(response.array()));
+        assertNotSame(response.array(), pool.tryAllocate(SIZE).array());
     }
 
     private static void assertRecords(List<ConsumerRecord<byte[], byte[]>> records, boolean withHeaders) {

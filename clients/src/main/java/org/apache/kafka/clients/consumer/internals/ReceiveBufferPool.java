@@ -52,7 +52,11 @@ final class ReceiveBufferPool implements MemoryPool {
 
     private final long maxRetainedBytes;
     private final ArrayList<byte[]> free = new ArrayList<>();
-    /** Arrays handed out and not given back yet. The map is weak, so an array that never comes back is collected. */
+    /**
+     * Arrays handed out that may still come back. The map is weak, so an array whose lease is never released is
+     * still collected. G1 cannot free an array of this size in a young collection while it has an entry here, so
+     * {@link #abandon(byte[])} removes the entry as soon as it is known that the array will not come back.
+     */
     private final Map<byte[], Boolean> handedOut = new WeakHashMap<>();
     private long retainedBytes;
     private boolean closed;
@@ -135,6 +139,11 @@ final class ReceiveBufferPool implements MemoryPool {
         retainedBytes += array.length;
     }
 
+    /** Stops tracking an array that must never be used again. After this, {@link #recycle(byte[])} ignores it. */
+    private synchronized void abandon(byte[] array) {
+        handedOut.remove(array);
+    }
+
     private void forget(int length) {
         retainedBytes -= length;
         JVM_RETAINED_BYTES.addAndGet(-length);
@@ -213,7 +222,11 @@ final class ReceiveBufferPool implements MemoryPool {
 
         /** Called once by the creator and once by each part. */
         void release() {
-            if (holders.decrementAndGet() == 0 && !tainted && array != null)
+            if (holders.decrementAndGet() != 0 || array == null)
+                return;
+            if (tainted)
+                pool.abandon(array);
+            else
                 pool.recycle(array);
         }
     }
