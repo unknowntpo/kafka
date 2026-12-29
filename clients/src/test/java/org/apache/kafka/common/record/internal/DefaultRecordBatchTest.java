@@ -463,7 +463,9 @@ public class DefaultRecordBatchTest {
             batch.setMaxTimestamp(TimestampType.LOG_APPEND_TIME, 99L);
 
         List<Record> expected = new ArrayList<>();
-        batch.iterator().forEachRemaining(expected::add);
+        try (CloseableIterator<Record> iterator = batch.streamingIterator(BufferSupplier.NO_CACHING)) {
+            iterator.forEachRemaining(expected::add);
+        }
         assertEquals(simpleRecords.length, expected.size());
 
         try (CloseableIterator<Record> iterator = batch.reusingIterator(BufferSupplier.create(), null)) {
