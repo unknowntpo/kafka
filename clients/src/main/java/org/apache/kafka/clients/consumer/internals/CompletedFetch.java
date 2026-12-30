@@ -508,7 +508,6 @@ public class CompletedFetch {
         if (isConsumed)
             return Collections.emptyList();
 
-        List<ConsumerRecord<K, V>> records = new ArrayList<>();
         // The reused Record gives out buffers that are valid only until the next record. Only deserializers that
         // do not keep these buffers can use it.
         reuseRecords = deserializers.simple();
