@@ -112,7 +112,7 @@ class SocketBufferTest(Test):
 
     def memory_events(self, *nodes):
         """How often the kernel throttled sockets or killed a process because of the memory limit of the containers."""
-        found = [dict(line.split() for line in self.output(n, "cat /sys/fs/cgroup/memory.events").splitlines()) for n in nodes]
+        found = [dict(line.split() for line in self.output(n, "cat /sys/fs/cgroup/memory.events || true").splitlines()) for n in nodes]
         return {k: sum(int(f[k]) for f in found) if all(k in f for f in found) else None for k in ("sock_throttled", "oom_kill")}
 
     def read(self, r, config, delay, records):
