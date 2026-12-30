@@ -57,7 +57,7 @@ def build(spec):
     """
     home, out = spec["home"], spec["out"]
     jars = [j for j in glob.glob(home + "/clients/build/libs/kafka-clients-*.jar")
-            if not re.search(r"-(test|sources|javadoc|test-sources)\.jar$", j)]
+            if not re.search(r"-(test|test-fixtures|sources|javadoc|test-sources)\.jar$", j)]
     if len(jars) != 1:
         raise SystemExit("expected one jar of the clients, found %s" % jars)
     libs = sorted(j for j in glob.glob(home + "/core/build/dependant-libs-*/*.jar")

@@ -92,6 +92,8 @@ def cpu_list(cpus):
 class BoundKafka(KafkaService):
     """A broker that is bound to some CPUs."""
 
+    __module__ = KafkaService.__module__     # ducktape looks for the templates of a service beside its module
+
     def __init__(self, context, cpus):
         super(BoundKafka, self).__init__(context, num_nodes=1, zk=None, server_prop_overrides=[
             ["num.network.threads", str(max(3, len(cpus) // 2))],
