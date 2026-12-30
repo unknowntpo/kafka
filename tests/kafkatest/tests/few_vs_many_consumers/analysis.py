@@ -16,9 +16,10 @@
 """
 The rules of the measurement and the numbers that come out of it. Only the standard library, no ducktape.
 
-    python3 analysis.py <summary.json> <summary.json> <summary.json>
+    python3 analysis.py <summary.json> ...
 
-combines the jobs of one data set. A job is one machine, so the jobs, not the rounds, are what must agree.
+combines the jobs, three for each kind of test and data set. A job is one machine, so the jobs, not the rounds, are
+what must agree.
 """
 
 import json
@@ -49,9 +50,25 @@ RULES = {
     "stop_min_pairs": 8,
     # A job says something about two cells only with this many rounds in which both are valid.
     "job_min_pairs": 4,
-    # What counts as a gain that is worth it, and how many jobs must agree.
+    # A connection of a consumer is one for fetches if it received more than this share of all bytes.
+    "fetch_connection_share": 0.001,
+    # CLAIMS: how much less CPU time, and how many jobs must agree.
     "worth_it": 0.10,
     "jobs": 3,
+}
+
+# What the measurement is to show about one_new, one consumer of the new version with one connection for fetches to
+# each broker, against many_old, one consumer of the old version for each CPU. Written before the first measurement.
+# Each claim is shown only if every one of the three jobs says "yes".
+CLAIMS = {
+    # test_compare_*, at the same rate
+    "cpu": "clients and broker together use at least 10% less CPU time for each GiB, more than the noise of the job",
+    "one_fetch_connection": "the one consumer has one connection for fetches",
+    "connections": "not more connections for fetches, and not more connections in total",
+    "fetches": "not more fetches in a second",
+    "broker_cpu": "the broker does not use more CPU time for each GiB",
+    # test_unlimited_*
+    "throughput": "without a limit, the throughput is not lower",
 }
 
 
@@ -188,7 +205,9 @@ def evaluate(client, broker, cell):
          "client_threads_s_gib": {k: v / c["seconds"] / gib_s for k, v in sorted(c["groups"].items())},
          "jit_share": c["groups"].get("jit", 0.0) / c["cpu"],
          "disk_read_bytes": b["disk"], "rss_bytes": sum(v or 0 for v in client["rss"].values()),
-         "connections": client["connections"], "fetches_s": fetches, "steal_share": {}, "other_programs_share": {},
+         "connections": len(client["connections"]),
+         "fetch_connections": sum(x > RULES["fetch_connection_share"] * sum(client["connections"].values())
+                                  for x in client["connections"].values()), "fetches_s": fetches, "steal_share": {}, "other_programs_share": {},
          "interrupts_share": {}, "errors": [], "void": [], "flags": []}
     r["total_s_gib"] = r["client_s_gib"] + r["broker_s_gib"]
     r["total_without_jit_s_gib"] = r["total_s_gib"] - r["client_threads_s_gib"].get("jit", 0.0)
@@ -247,8 +266,9 @@ def void_counts(runs):
 
 
 def held(cells, name):
-    shares = [r["target_share"] for r in cells.get(name, {}).values()]
-    return bool(shares) and statistics.median(shares) >= RULES["target_held_share"]
+    """Was the target rate held? A run without a limit has none."""
+    shares = [r["target_share"] for r in cells.get(name, {}).values() if "target_share" in r]
+    return not shares or statistics.median(shares) >= RULES["target_held_share"]
 
 
 def control(runs, first, again):
@@ -266,42 +286,68 @@ def control(runs, first, again):
         stop.append("two equal cells differ")
     if void > RULES["stop_void_share"]:
         stop.append("too many void runs")
-    if not (held(cells, first) and held(cells, again)):
+    if d and not (held(cells, first) and held(cells, again)):
         stop.append("the target rate was not held")
     return {"decision": "stop, ask for a dedicated machine" if stop else "go on", "reasons": stop, "pairs": len(d),
             "sd": statistics.stdev(d) if len(d) > 1 else None, "median": statistics.median(d) if d else None,
             "differences": d, "void_share": void}
 
 
+def difference(cells, a, b, first, again, key):
+    """
+    a / b in this job, for each round, and their median. Only a difference that is larger than the largest one between
+    the two equal cells in any round of this job is "lower" or "higher".
+    """
+    x, same = ratios(cells, a, b, key), [abs(y - 1) for y in ratios(cells, again, first, key)]
+    d = {"ratios": x, "ratio": statistics.median(x) if x else None, "noise": max(same) if same else None}
+    if min(len(x), len(same)) < RULES["job_min_pairs"]:
+        d["outcome"] = "too few valid rounds"
+    elif not (held(cells, a) and held(cells, b)):
+        d["outcome"] = "target not held"
+    elif abs(d["ratio"] - 1) <= d["noise"]:
+        d["outcome"] = "unclear"
+    else:
+        d["outcome"] = "lower" if d["ratio"] < 1 else "higher"
+    return d
+
+
 def compare(runs, pairs, first, again):
-    """
-    For each pair (a, b): does a cost less than b in this job? Only a difference that is larger than the largest one
-    between the two equal cells in any round of this job counts as "lower" or "higher".
-    """
+    """{"a / b": {quantity: difference}} for each pair (a, b)."""
     cells = valid(runs)
-    same = [abs(x - 1) for x in ratios(cells, again, first)]
-    noise = max(same) if len(same) >= RULES["job_min_pairs"] else None
-    out = {}
-    for a, b in pairs:
-        x = ratios(cells, a, b)
-        c = {"rounds": len(x), "ratio": statistics.median(x) if x else None, "ratios": x,
-             "ratio_without_jit": statistics.median(ratios(cells, a, b, "total_without_jit_s_gib")) if x else None}
-        if len(x) < RULES["job_min_pairs"] or noise is None:
-            c["outcome"] = "too few valid rounds"
-        elif not (held(cells, a) and held(cells, b)):
-            c["outcome"] = "target not held"
-        elif abs(c["ratio"] - 1) <= noise:
-            c["outcome"] = "unclear"
-        else:
-            c["outcome"] = "lower" if c["ratio"] < 1 else "higher"
-        out["%s / %s" % (a, b)] = c
-    return {"noise": noise, "comparisons": out}
+    return {"%s / %s" % (a, b): {key: difference(cells, a, b, first, again, key)
+                                 for key in ("total_s_gib", "total_without_jit_s_gib", "client_s_gib", "broker_s_gib", "fetches_s", "mib_s")}
+            for a, b in pairs}
+
+
+def claims(runs, limited, first, again, new="one_new"):
+    """What this job says to each of the CLAIMS: "yes", "no", or "unclear"."""
+    cells = valid(runs)
+
+    def at_most(key, limit=1.0, sign=1):
+        """a / b is at most the limit; above it, it is a "no" only outside of the noise."""
+        d = difference(cells, new, first, first, again, key)
+        if d["outcome"] in ("too few valid rounds", "target not held"):
+            return "unclear"
+        if sign * d["ratio"] <= sign * limit:
+            return "yes" if limit == 1.0 or d["outcome"] != "unclear" else "unclear"
+        return "unclear" if limit == 1.0 and d["outcome"] == "unclear" else "no"
+
+    if not limited:
+        return {"throughput": at_most("mib_s", sign=-1)}
+    out = {"cpu": at_most("total_s_gib", 1 - RULES["worth_it"]), "fetches": at_most("fetches_s"), "broker_cpu": at_most("broker_s_gib")}
+    mine, others = list(cells.get(new, {}).values()), list(cells.get(first, {}).values())
+    if min(len(mine), len(others)) < RULES["job_min_pairs"]:
+        return dict(out, one_fetch_connection="unclear", connections="unclear")
+    # Connections are counted, so there is no noise: every round must agree.
+    out["one_fetch_connection"] = "yes" if all(r["fetch_connections"] == 1 for r in mine) else "no"
+    out["connections"] = "yes" if all(max(r[k] for r in mine) <= min(r[k] for r in others) for k in ("connections", "fetch_connections")) else "no"
+    return out
 
 
 def medians(runs):
     """The table of a job: the median of the valid rounds for each cell."""
     keys = ("mib_s", "target_share", "total_s_gib", "client_s_gib", "broker_s_gib", "total_without_jit_s_gib", "jit_share",
-            "rss_bytes", "connections", "fetches_s")
+            "rss_bytes", "connections", "fetch_connections", "fetches_s")
     return {cell: dict({k: statistics.median(r[k] for r in rounds.values()) for k in keys if all(r.get(k) is not None for r in rounds.values())},
                        rounds=len(rounds)) for cell, rounds in valid(runs).items()}
 
@@ -309,41 +355,48 @@ def medians(runs):
 # ---- all jobs of one data set
 
 def combine(summaries):
-    """A conclusion needs three jobs that say the same. The rounds of different jobs are never mixed."""
+    """The jobs of one kind. The rounds of different jobs are never mixed: a conclusion needs three jobs that agree."""
     if len(set(s["job"] for s in summaries)) != len(summaries):
         raise ValueError("the same job is given twice")
-    for key in ("kind", "data", "versions", "settings"):
+    for key in ("kind", "data", "versions", "settings", "rules"):
         if any(s[key] != summaries[0][key] for s in summaries):
             raise ValueError("the jobs differ in " + key)
     if any(not s["cpus"]["good_for_conclusions"] for s in summaries):
         raise ValueError("a job ran on a machine that is too small")
-    out = {}
-    for name in summaries[0]["compare"]["comparisons"]:
-        jobs = [s["compare"]["comparisons"][name] for s in summaries]
-        outcomes = [j["outcome"] for j in jobs]
-        c = {"outcomes": outcomes, "job_ratios": [j["ratio"] for j in jobs]}
-        if len(jobs) < RULES["jobs"]:
-            c["conclusion"] = "none, %d of %d jobs" % (len(jobs), RULES["jobs"])
-        elif len(set(outcomes)) == 1 and outcomes[0] in ("lower", "higher"):
-            c["ratio"] = statistics.median(c["job_ratios"])
-            c["conclusion"] = outcomes[0]
-            c["worth_it"] = c["ratio"] <= 1 - RULES["worth_it"]
-        else:
-            c["conclusion"] = "none, the jobs do not agree"
-        out[name] = c
+    enough = len(summaries) >= RULES["jobs"]
+
+    def agreed(says, values):
+        if not enough:
+            return "none, %d of %d jobs" % (len(says), RULES["jobs"])
+        return says[0] if len(set(says)) == 1 and says[0] in values else "none, the jobs do not agree or are unclear"
+
+    out = {"claims": {}, "differences": {}}
+    for name in summaries[0]["claims"]:
+        says = [s["claims"][name] for s in summaries]
+        out["claims"][name] = {"jobs": says, "conclusion": agreed(says, ("yes", "no"))}
+    for name, quantities in summaries[0]["compare"].items():
+        for key in quantities:
+            jobs = [s["compare"][name][key] for s in summaries]
+            says = [j["outcome"] for j in jobs]
+            out["differences"][name, key] = {"jobs": says, "job_ratios": [j["ratio"] for j in jobs],
+                                             "conclusion": agreed(says, ("lower", "higher"))}
     return out
 
 
 def main(paths):
-    summaries = []
+    kinds = {}
     for path in paths:
         with open(path) as f:
-            summaries.append(json.load(f))
-    for name, c in combine(summaries).items():
-        print("%-45s %-28s jobs: %s%s" % (
-            name, c["conclusion"],
-            ", ".join("%s %s" % (o, "-" if r is None else "%+.1f%%" % (100 * (r - 1))) for o, r in zip(c["outcomes"], c["job_ratios"])),
-            "  median %+.1f%%, %s" % (100 * (c["ratio"] - 1), "worth it" if c["worth_it"] else "less than worth it") if "ratio" in c else ""))
+            s = json.load(f)
+        kinds.setdefault((s["data"], s["kind"]), []).append(s)
+    for (data, kind), summaries in sorted(kinds.items()):
+        result = combine(summaries)
+        print("== %s, %s, %d jobs" % (data, kind, len(summaries)))
+        for name, c in result["claims"].items():
+            print("%s: %s (%s)\n    %s" % (name, c["conclusion"], ", ".join(c["jobs"]), CLAIMS[name]))
+        for (name, key), d in result["differences"].items():
+            print("%-32s %-24s %s: %s" % (name, key, d["conclusion"], ", ".join(
+                "%s %s" % (o, "-" if r is None else "%+.1f%%" % (100 * (r - 1))) for o, r in zip(d["jobs"], d["job_ratios"]))))
 
 
 if __name__ == "__main__":

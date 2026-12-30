@@ -43,7 +43,8 @@ VERSIONS = {
     "per_connection": {"patch": "per_connection.patch", "properties": {}, "properties_by_cpus": {}},
 }
 
-# (version, consumers). The consumers of a cell share the CPUs of the clients equally; 0 is one consumer for each CPU.
+# (version, consumers). one_new has one connection for fetches to the broker: a version that needs an option for that
+# has it in "properties". The number of these connections is measured, also for one_per_connection, which may have more. The consumers of a cell share the CPUs of the clients equally; 0 is one consumer for each CPU.
 CELLS = {
     "many_old": ("old", 0),
     "many_old_again": ("old", 0),        # the same once more: what differs between these two is noise
@@ -75,7 +76,7 @@ SETTINGS = {
     "fvm_budget_minutes": 80,            # no new round after this time
     "fvm_client_cpus": 4,
     "fvm_partitions": 16,
-    "fvm_heap": "1g",
+    "fvm_heap_mib": 4096,                # of all consumers of a cell together, so it is the same in every cell
 }
 
 # A test of this module holds this lock while it uses the machine. Its process never releases it.
@@ -174,6 +175,21 @@ class FewVsManyConsumersTest(Test):
 
     @cluster(num_nodes=2)
     @matrix(metadata_quorum=[quorum.combined_kraft])
+    def test_unlimited_lz4(self, metadata_quorum):
+        return self.unlimited("lz4")
+
+    @cluster(num_nodes=2)
+    @matrix(metadata_quorum=[quorum.combined_kraft])
+    def test_unlimited_zstd(self, metadata_quorum):
+        return self.unlimited("zstd")
+
+    @cluster(num_nodes=2)
+    @matrix(metadata_quorum=[quorum.combined_kraft])
+    def test_unlimited_uncompressed(self, metadata_quorum):
+        return self.unlimited("uncompressed")
+
+    @cluster(num_nodes=2)
+    @matrix(metadata_quorum=[quorum.combined_kraft])
     def test_split_lz4(self, metadata_quorum):
         return self.split("lz4")
 
@@ -188,10 +204,15 @@ class FewVsManyConsumersTest(Test):
         return self.split("uncompressed")
 
     def compare(self, data):
+        """All cells at the same rate."""
         return self.measure("compare", data, [BASE, AGAIN, "one_old", "one_new", "one_per_connection"], self.settings["fvm_rounds"])
 
+    def unlimited(self, data):
+        """The cells of compare, as fast as they can."""
+        return self.measure("unlimited", data, [BASE, AGAIN, "one_old", "one_new", "one_per_connection"], self.settings["fvm_rounds"])
+
     def split(self, data):
-        """Two consumers with half of the CPUs each. One job has no time for these cells and those of compare."""
+        """Two consumers with half of the CPUs each, at the same rate. One job has no time for these cells and those of compare."""
         return self.measure("split", data, [BASE, AGAIN, "one_new", "two_new", "two_per_connection"], self.settings["fvm_rounds"])
 
     # ---- one job
@@ -231,10 +252,11 @@ class FewVsManyConsumersTest(Test):
         self.verify(versions)
         summary["minutes_before_runs"] = (time.time() - started) / 60
 
-        pilots = [self.run_cell(BASE, 0, 0.0) for _ in range(self.settings["fvm_pilots"])]
+        warm_up = self.run_cell(BASE, 0, 0.0) if kind == "unlimited" else None      # of the broker
+        pilots = [] if warm_up else [self.run_cell(BASE, 0, 0.0) for _ in range(self.settings["fvm_pilots"])]
         rates = [p["mib_s"] for p in pilots if not p["void"] and not p["errors"]]
-        assert rates, "no valid run without a limit: %s" % pilots
-        target = statistics.median(rates) * self.settings["fvm_target_share"]
+        assert rates or warm_up, "no valid run without a limit: %s" % pilots
+        target = statistics.median(rates) * self.settings["fvm_target_share"] if rates else 0.0
         summary.update(pilot_mib_s=rates, target_mib_s=target)
 
         order = list(cells)
@@ -264,6 +286,7 @@ class FewVsManyConsumersTest(Test):
             pairs += [p for p in (("one_new", "one_old"), ("one_per_connection", "one_new"), ("two_new", "one_new"),
                                   ("two_per_connection", "two_new")) if p[0] in cells and p[1] in cells]
             summary["compare"] = analysis.compare(self.runs, pairs, BASE, AGAIN)
+            summary["claims"] = analysis.claims(self.runs, kind != "unlimited", BASE, AGAIN)
         self.save("summary.json", json.dumps(summary, indent=1, sort_keys=True) + "\n")
         # Wrong records are no disturbance. Everything is saved before the test fails.
         wrong = [(x["name"], x["result"]["errors"]) for x in self.runs if x["result"]["errors"]]
@@ -325,7 +348,7 @@ class FewVsManyConsumersTest(Test):
     def java(self, version, consumer_cpus, options=()):
         d = VERSIONS[version]
         properties = dict(d["properties"], **d["properties_by_cpus"].get(consumer_cpus, {}))
-        heap = self.settings["fvm_heap"]
+        heap = "%dm" % (self.settings["fvm_heap_mib"] * consumer_cpus // len(self.cpus["clients"]))
         return ["java", "-Xms" + heap, "-Xmx" + heap, "-XX:+UseG1GC",
                 "-Dlog4j2.configurationFile=file:%s/config/tools-log4j2.yaml" % self.clients.path.home(self.node),
                 "-Dbench.class=" + self.built[version]["class"]] + list(options) + \

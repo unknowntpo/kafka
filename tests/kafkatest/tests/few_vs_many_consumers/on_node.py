@@ -137,19 +137,32 @@ def snapshot(pids, cpus):
     return s
 
 
+def received(port):
+    """{local address: received bytes} of the connections of this node to the port of the broker."""
+    if not port:
+        return {}
+    out = subprocess.run(["ss", "-HtniO", "state", "established", "( dport = :%d )" % port],
+                         stdout=subprocess.PIPE, universal_newlines=True, check=True).stdout
+    found = {}
+    for line in out.splitlines():
+        count = re.search(r"bytes_received:(\d+)", line)       # not there before the first byte
+        found[line.split()[2]] = int(count.group(1)) if count else 0
+    return found
+
+
 def measure(w0, w1, pids, cpus, port=None):
     """Two snapshots, at w0 and at w1, and once a second between them the counters of the CPUs."""
+    time.sleep(max(0, w0 - 1 - time.time()))
+    before = received(port)
     time.sleep(max(0, w0 - time.time()))
-    start, seconds, connections = snapshot(pids, cpus), [], None
+    start, seconds = snapshot(pids, cpus), []
     for s in range(1, w1 - w0):
         time.sleep(max(0, w0 + s - time.time()))
         seconds.append([round(x, 2) for x in cpus_now(cpus)])
-        if port and s == (w1 - w0) // 2:
-            ss = subprocess.run(["ss", "-Htn", "state", "established", "( dport = :%d )" % port],
-                                stdout=subprocess.PIPE, universal_newlines=True).stdout
-            connections = len(ss.splitlines())
     time.sleep(max(0, w1 - time.time()))
     end = snapshot(pids, cpus)
+    after = received(port)
+    connections = {address: count - before.get(address, 0) for address, count in after.items()}
     memory = {}                        # reading it stops the process for a moment, so it comes after the window
     for pid in pids:
         rss = re.search(r"^Rss:\s+(\d+)", read("/proc/%d/smaps_rollup" % pid), re.MULTILINE)

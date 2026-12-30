@@ -35,19 +35,20 @@ def role(cpu, busy, stolen=0.0, disk=0, jit=0.0):
 
 def client(cpu=12.0, mib_s=50, **kwargs):
     lines = ["CODE /v/classes/ 1"] + ["T %d 0 %d 2 900000 %d" % (s * 1000, (s - 990) * mib_s * 2 ** 20, s) for s in range(990, 1033)] + ["DONE 0 1 0"]
-    return dict(role(cpu, kwargs.pop("busy", cpu), **kwargs), exit_codes=[0, 0], errors=["", ""], output=[lines, lines], rss={"7": 5}, connections=4)
+    return dict(role(cpu, kwargs.pop("busy", cpu), **kwargs), exit_codes=[0, 0], errors=["", ""], output=[lines, lines], rss={"7": 5}, connections={"1": 9000, "2": 9000, "3": 4, "4": 0})
 
 
 def runs(costs):
     """costs: {cell: [cost of each round, None for a void one]}"""
-    return [{"cell": cell, "round": r, "result": {"void": [] if x else ["steal"], "errors": [], "target_share": 1.0, "total_s_gib": x,
-                                                  "total_without_jit_s_gib": x}}
+    return [{"cell": cell, "round": r, "result": {"void": [] if x else ["steal"], "errors": [], "target_share": 1.0, "connections": 3, "fetch_connections": 1, **dict.fromkeys(
+        ("total_s_gib", "total_without_jit_s_gib", "client_s_gib", "broker_s_gib", "fetches_s", "mib_s"), x)}}
             for cell, values in costs.items() for r, x in enumerate(values, 1)]
 
 
-def job(name, ratio, noise=0.01):
-    compared = analysis.compare(runs({"a": [1.0] * 5, "again": [1 + noise] * 5, "b": [ratio] * 5}), [("b", "a")], "a", "again")
-    return {"job": name, "kind": "compare", "data": "lz4", "versions": 1, "settings": 1, "cpus": {"good_for_conclusions": True}, "compare": compared}
+def job(name, ratio, noise=0.01, limited=True):
+    r = runs({"a": [1.0] * 5, "again": [1 + noise] * 5, "b": [ratio] * 5})
+    return {"job": name, "kind": "compare", "data": "lz4", "versions": 1, "settings": 1, "rules": 1, "cpus": {"good_for_conclusions": True},
+            "compare": analysis.compare(r, [("b", "a")], "a", "again"), "claims": analysis.claims(r, limited, "a", "again", "b")}
 
 
 class CheckFewVsManyConsumers(object):
@@ -72,6 +73,7 @@ class CheckFewVsManyConsumers(object):
         assert r["client_s_gib"] == pytest.approx(12 / 30.0 / (100 / 1024.0))
         assert r["total_s_gib"] == pytest.approx(18 / 30.0 / (100 / 1024.0))
         assert r["target_share"] == pytest.approx(1)
+        assert (r["connections"], r["fetch_connections"]) == (4, 2)
 
     @pytest.mark.parametrize("measured, reason", [
         ((client(stolen=0.7), role(6.0, 6.0)), "steal on the CPUs of the clients"),
@@ -105,20 +107,44 @@ class CheckFewVsManyConsumers(object):
         assert reasons([x + 0.05 for x in quiet]) == ["two equal cells differ"]
         assert reasons([0.9, 1.1] * 5) == ["the differences spread too much"]
         assert reasons(quiet[:7] + [None] * 3) == ["only 7 valid pairs"]
-        assert reasons([None] * 10) == ["only 0 valid pairs", "too many void runs", "the target rate was not held"]
+        assert reasons([None] * 10) == ["only 0 valid pairs", "too many void runs"]
 
     def check_job_outcome(self):
-        name = "b / a"
-        assert job("1", 0.95)["compare"]["comparisons"][name]["outcome"] == "lower"
-        assert job("1", 1.05)["compare"]["comparisons"][name]["outcome"] == "higher"
-        assert job("1", 0.95, noise=0.06)["compare"]["comparisons"][name]["outcome"] == "unclear"
+        def outcome(*args, **kwargs):
+            return job("1", *args, **kwargs)["compare"]["b / a"]["total_s_gib"]["outcome"]
+
+        assert outcome(0.95) == "lower"
+        assert outcome(1.05) == "higher"
+        assert outcome(0.95, noise=0.06) == "unclear"
+
+    @pytest.mark.parametrize("ratio, noise, cpu, broker_cpu, throughput", [
+        (0.85, 0.01, "yes", "yes", "no"),
+        (0.85, 0.20, "unclear", "yes", "unclear"),
+        (0.95, 0.01, "no", "yes", "no"),
+        (1.02, 0.03, "no", "unclear", "yes"),
+        (1.10, 0.03, "no", "no", "yes")])
+    def check_claims_of_a_job(self, ratio, noise, cpu, broker_cpu, throughput):
+        says = job("1", ratio, noise)["claims"]
+        assert (says["cpu"], says["broker_cpu"], says["fetches"]) == (cpu, broker_cpu, broker_cpu)
+        assert (says["one_fetch_connection"], says["connections"]) == ("yes", "yes")
+        assert job("1", ratio, noise, limited=False)["claims"] == {"throughput": throughput}
+
+    def check_connections_of_every_round(self):
+        r = runs({"a": [1.0] * 5, "again": [1.0] * 5, "b": [0.8] * 5})
+        r[-1]["result"].update(connections=4, fetch_connections=2)
+        says = analysis.claims(r, True, "a", "again", "b")
+        assert (says["one_fetch_connection"], says["connections"]) == ("no", "no")
 
     def check_jobs_must_agree(self):
-        same = analysis.combine([job("1", 0.80), job("2", 0.85), job("3", 0.95)])["b / a"]
-        assert (same["conclusion"], same["worth_it"], same["ratio"]) == ("lower", True, 0.85)
-        assert not analysis.combine([job("1", 0.93), job("2", 0.85), job("3", 0.95)])["b / a"]["worth_it"]
-        for third in (job("3", 1.05), job("3", 0.8, noise=0.3)):
-            assert analysis.combine([job("1", 0.80), job("2", 0.85), third])["b / a"]["conclusion"] == "none, the jobs do not agree"
-        assert analysis.combine([job("1", 0.80), job("2", 0.85)])["b / a"]["conclusion"] == "none, 2 of 3 jobs"
+        def conclusion(*jobs):
+            c = analysis.combine(list(jobs))
+            return c["claims"]["cpu"]["conclusion"], c["differences"]["b / a", "total_s_gib"]["conclusion"]
+
+        none = "none, the jobs do not agree or are unclear"
+        assert conclusion(job("1", 0.80), job("2", 0.85), job("3", 0.88)) == ("yes", "lower")
+        assert conclusion(job("1", 0.80), job("2", 0.85), job("3", 0.95)) == (none, "lower")
+        assert conclusion(job("1", 0.80), job("2", 0.85), job("3", 1.05)) == (none, none)
+        assert conclusion(job("1", 0.80), job("2", 0.85), job("3", 0.8, noise=0.3)) == (none, none)
+        assert conclusion(job("1", 0.80), job("2", 0.85)) == ("none, 2 of 3 jobs",) * 2
         with pytest.raises(ValueError):
-            analysis.combine([job("1", 0.80), job("1", 0.80), job("2", 0.80)])
+            conclusion(job("1", 0.80), job("1", 0.80), job("2", 0.80))
