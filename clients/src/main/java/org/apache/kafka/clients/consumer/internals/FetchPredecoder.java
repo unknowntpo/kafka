@@ -63,7 +63,11 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
     static <K, V> FetchPredecoder<K, V> maybeCreate(FetchConfig fetchConfig, Deserializers<K, V> deserializers) {
         if (!deserializers.simple())
             return null;
-        int threads = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
+        // Measurement switch: the number of decoder threads. With 0 the application thread decodes the records.
+        int threads = Integer.getInteger("c3x.decoderThreads",
+                Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2)));
+        if (threads <= 0)
+            return null;
         return new FetchPredecoder<>(fetchConfig, deserializers, threads);
     }
 
