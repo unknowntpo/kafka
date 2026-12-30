@@ -43,8 +43,9 @@ VERSIONS = {
     "per_connection": {"patch": "per_connection.patch", "properties": {}, "properties_by_cpus": {}},
 }
 
-# (version, consumers). one_new has one connection for fetches to the broker: a version that needs an option for that
-# has it in "properties". The number of these connections is measured, also for one_per_connection, which may have more. The consumers of a cell share the CPUs of the clients equally; 0 is one consumer for each CPU.
+# (version, consumers). The consumers of a cell share the CPUs of the clients equally; 0 is one consumer for each CPU.
+# one_new has one connection for fetches to the broker: a version that needs an option for that has it in "properties".
+# The test counts these connections, also for one_per_connection, which may have more.
 CELLS = {
     "many_old": ("old", 0),
     "many_old_again": ("old", 0),        # the same once more: what differs between these two is noise
