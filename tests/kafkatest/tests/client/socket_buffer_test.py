@@ -31,9 +31,19 @@ CONFIGS = {"A": (102400, 65536), "B": (102400, -1), "C": (-1, -1)}
 
 
 def faster(rates):
-    """The only decision, fixed before the first measurement. rates: {(config, delay in ms): [MiB/s of each round]}"""
+    """Is C faster than A? Fixed before the first measurement. rates: {(config, delay in ms): [MiB/s of each round]}"""
     return (all(min(rates["C", d]) > max(rates["A", d]) for d in (1, 10))
             and median(rates["C", 0]) >= 0.95 * median(rates["A", 0]))
+
+
+def broker_gain(rates, delay):
+    """Is the median of C at least twice the median of B?"""
+    return median(rates["C", delay]) >= 2 * median(rates["B", delay])
+
+
+def change_broker(rates):
+    """Is the default of the broker worth a change too? Otherwise only the consumer changes. Fixed before the first measurement."""
+    return all(broker_gain(rates, d) for d in (1, 10))
 
 
 def table(rates, marks):
@@ -41,8 +51,9 @@ def table(rates, marks):
     for d in sorted({d for _, d in rates}):
         for c in CONFIGS:
             r, m = rates[c, d], median(rates[c, d])
+            notes = ["C / B >= 2: %s" % ("yes" if broker_gain(rates, d) else "no")] if c == "C" and d in (1, 10) else []
             lines.append("%d | %s | %.1f | %.1f | %.1f | %.2f | %.2f%s" % (
-                d, c, m, min(r), max(r), m / median(rates["A", d]), m / median(rates["B", d]), " " + "; ".join(marks.get((c, d), []))))
+                d, c, m, min(r), max(r), m / median(rates["A", d]), m / median(rates["B", d]), " " + "; ".join(notes + marks.get((c, d), []))))
     return lines
 
 
@@ -89,7 +100,7 @@ class SocketBufferTest(Test):
         lines = table(rates, marks)
         self.logger.info("\n".join(lines))
         system = self.output(self.broker, "uname -r; sysctl net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.core.rmem_max net.core.wmem_max 2>&1")
-        return {"table": lines, "faster": faster(rates), "system": system.splitlines()}
+        return {"table": lines, "faster": faster(rates), "change_broker": change_broker(rates), "system": system.splitlines()}
 
     @staticmethod
     def records(mib):
