@@ -16,6 +16,10 @@
  */
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryPoolMXBean;
+import java.lang.management.MemoryType;
+import java.lang.reflect.Field;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -33,6 +37,8 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.message.FetchResponseData;
+import org.apache.kafka.common.record.internal.BaseRecords;
 
 /**
  * One consumer in one process.
@@ -176,18 +182,63 @@ public class Bench {
         System.out.println("DONE " + errors + " " + passes + " " + badPasses);
     }
 
-    /** Once a second: "T millis records bytes assigned lastAssignmentMillis fetches", all cumulative. */
+    /**
+     * Once a second: "T millis records bytes assigned lastAssignmentMillis fetches heapPeak bufferedMean bufferedMax".
+     * The first ones are cumulative, the last three are about this second.
+     */
     static void tick(KafkaConsumer<byte[], byte[]> c) {
         try {
             while (true) {
-                Thread.sleep(1000 - System.currentTimeMillis() % 1000);
+                long sum = 0, max = 0, samples = 0, end = (System.currentTimeMillis() / 1000 + 1) * 1000;
+                for (long now; (now = System.currentTimeMillis()) < end; samples++) {
+                    long buffered = buffered(c);
+                    sum += buffered;
+                    max = buffered < 0 ? -1 : Math.max(max, buffered);
+                    Thread.sleep(Math.min(100, end - now));
+                }
                 long[] v = published;
-                System.out.println("T " + System.currentTimeMillis() + " " + v[0] + " " + v[1] + " " + assigned + " " + lastAssignmentMillis + " " + fetches(c));
+                System.out.println("T " + System.currentTimeMillis() + " " + v[0] + " " + v[1] + " " + assigned + " " + lastAssignmentMillis + " " + fetches(c)
+                        + " " + heapPeak() + " " + sum / Math.max(1, samples) + " " + max);
                 System.out.flush();
             }
         } catch (InterruptedException | RuntimeException e) {
             System.out.println("TICKER " + e);
         }
+    }
+
+    /** The parts of the heap need not have their peaks at the same time, so this is an upper limit. */
+    static long heapPeak() {
+        long peak = 0;
+        for (MemoryPoolMXBean pool : ManagementFactory.getMemoryPoolMXBeans())
+            if (pool.getType() == MemoryType.HEAP) { peak += pool.getPeakUsage().getUsed(); pool.resetPeakUsage(); }
+        return peak;
+    }
+
+    /**
+     * Bytes of the responses, as they came from the broker, that wait in the consumer or are being read. No metric has
+     * this, so it is read from private fields; -1 if a version has others. Records that a version has already decoded
+     * are not counted.
+     */
+    static long buffered(KafkaConsumer<byte[], byte[]> c) {
+        try {
+            Object buffer = field(field(c, "delegate"), "fetchBuffer"), current = field(buffer, "nextInLineFetch");
+            long bytes = current == null || (boolean) field(current, "isConsumed") ? 0 : size(current);
+            for (Object waiting : (Iterable<?>) field(buffer, "completedFetches")) if (waiting != current) bytes += size(waiting);
+            return bytes;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return -1;
+        }
+    }
+
+    static long size(Object fetch) throws ReflectiveOperationException {
+        BaseRecords records = ((FetchResponseData.PartitionData) field(fetch, "partitionData")).records();
+        return records == null ? 0 : records.sizeInBytes();
+    }
+
+    static Object field(Object owner, String name) throws ReflectiveOperationException {
+        Field f = owner.getClass().getDeclaredField(name);
+        f.setAccessible(true);
+        return f.get(owner);
     }
 
     static long fetches(KafkaConsumer<byte[], byte[]> c) {

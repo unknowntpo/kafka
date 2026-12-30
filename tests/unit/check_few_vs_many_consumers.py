@@ -34,7 +34,7 @@ def role(cpu, busy, stolen=0.0, disk=0, jit=0.0):
 
 
 def client(cpu=12.0, mib_s=50, **kwargs):
-    lines = ["CODE /v/classes/ 1"] + ["T %d 0 %d 2 900000 %d" % (s * 1000, (s - 990) * mib_s * 2 ** 20, s) for s in range(990, 1033)] + ["DONE 0 1 0"]
+    lines = ["CODE /v/classes/ 1"] + ["T %d 0 %d 2 900000 %d %d 10 20" % (s * 1000, (s - 990) * mib_s * 2 ** 20, s, 100 + s % 10) for s in range(990, 1033)] + ["DONE 0 1 0"]
     return dict(role(cpu, kwargs.pop("busy", cpu), **kwargs), exit_codes=[0, 0], errors=["", ""], output=[lines, lines], rss={"7": 5}, connections={"1": 9000, "2": 9000, "3": 4, "4": 0})
 
 
@@ -65,6 +65,9 @@ class CheckFewVsManyConsumers(object):
         plan = analysis.cpu_plan([[[0], [1], [2], [3]]])
         assert (plan["rest"], plan["broker"], plan["clients"]) == ([0], [1], [2, 3])
         assert not plan["good_for_conclusions"] and not plan["clients_have_own_cache"]
+        plan = analysis.cpu_plan([[[0, 1], [2, 3]]])
+        assert (plan["rest"], plan["broker"], plan["clients"]) == ([0], [1], [2, 3])
+        assert not plan["good_for_conclusions"]
 
     def check_cost_of_a_run(self):
         r = analysis.evaluate(client(), role(6.0, 6.0), CELL)
@@ -74,6 +77,7 @@ class CheckFewVsManyConsumers(object):
         assert r["total_s_gib"] == pytest.approx(18 / 30.0 / (100 / 1024.0))
         assert r["target_share"] == pytest.approx(1)
         assert (r["connections"], r["fetch_connections"]) == (4, 2)
+        assert (r["heap_peak_bytes"], r["buffered_mean_bytes"], r["buffered_max_bytes"]) == (218, 20, 40)
 
     @pytest.mark.parametrize("measured, reason", [
         ((client(stolen=0.7), role(6.0, 6.0)), "steal on the CPUs of the clients"),
@@ -87,6 +91,12 @@ class CheckFewVsManyConsumers(object):
         cell = dict(CELL, w0=905) if reason == "group not settled" else CELL
         r = analysis.evaluate(measured[0], measured[1], cell)
         assert (r["void"], r["errors"]) == ([reason], [])
+
+    def check_version_without_the_buffer(self):
+        c = client()
+        c["output"][1] = [x.replace(" 10 20", " -1 -1") for x in c["output"][1]]
+        r = analysis.evaluate(c, role(6.0, 6.0), CELL)
+        assert (r["buffered_mean_bytes"], r["heap_peak_bytes"], r["void"], r["errors"]) == (None, 218, [], [])
 
     def check_wrong_results_are_errors(self):
         good = client()

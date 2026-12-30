@@ -105,6 +105,8 @@ def cpu_plan(topology, client_cpus=4):
     often serves its interrupts, and the last ones for the consumers, which so share no cache of the last level with
     the broker if the machine has two. What is left stays idle, for the programs of the host that nobody can bind.
     """
+    if sum(len(cache) for cache in topology) < 3:       # only for a trial: share cores between the roles
+        topology = [[[cpu] for core in cache for cpu in core] for cache in topology]
     cores = [core for cache in topology for core in cache]
     threads = len(cores[0])
     clients = max(1, client_cpus // threads)
@@ -174,6 +176,7 @@ def evaluate(client, broker, cell):
     """
     errors = ["exit code %s: %s" % (c, e[-300:]) for c, e in zip(client["exit_codes"], client["errors"]) if c != 0]
     ticks, settled, partitions, fetches = [], 0, 0, 0
+    heap, buffered_mean, buffered_max = 0, 0, 0        # sums over the consumers; None if a version does not tell
     for cpus, lines in zip(cell["consumers"], client["output"]):
         code = [line.split() for line in lines if line.startswith("CODE ")]
         if not code or code[0][1] != cell["classes"] or int(code[0][2]) != len(cpus):
@@ -189,6 +192,13 @@ def evaluate(client, broker, cell):
             settled, partitions = max(settled, t[-1][4]), partitions + t[-1][3]
             inside = [x for x in t if client["start"]["time"] * 1000 <= x[0] <= client["end"]["time"] * 1000]
             fetches += (inside[-1][5] - inside[0][5]) / (len(inside) - 1.0) if len(inside) > 1 else 0
+            if inside:
+                heap += max(x[6] for x in inside)
+                if buffered_mean is None or min(x[8] for x in inside) < 0:
+                    buffered_mean = buffered_max = None
+                else:
+                    buffered_mean += statistics.mean(x[7] for x in inside)
+                    buffered_max += max(x[8] for x in inside)
     if errors:
         return {"errors": errors, "void": [], "flags": []}
 
@@ -205,6 +215,7 @@ def evaluate(client, broker, cell):
          "client_threads_s_gib": {k: v / c["seconds"] / gib_s for k, v in sorted(c["groups"].items())},
          "jit_share": c["groups"].get("jit", 0.0) / c["cpu"],
          "disk_read_bytes": b["disk"], "rss_bytes": sum(v or 0 for v in client["rss"].values()),
+         "heap_peak_bytes": heap, "buffered_mean_bytes": buffered_mean, "buffered_max_bytes": buffered_max,
          "connections": len(client["connections"]),
          "fetch_connections": sum(x > RULES["fetch_connection_share"] * sum(client["connections"].values())
                                   for x in client["connections"].values()), "fetches_s": fetches, "steal_share": {}, "other_programs_share": {},
@@ -347,7 +358,7 @@ def claims(runs, limited, first, again, new="one_new"):
 def medians(runs):
     """The table of a job: the median of the valid rounds for each cell."""
     keys = ("mib_s", "target_share", "total_s_gib", "client_s_gib", "broker_s_gib", "total_without_jit_s_gib", "jit_share",
-            "rss_bytes", "connections", "fetch_connections", "fetches_s")
+            "rss_bytes", "heap_peak_bytes", "buffered_mean_bytes", "buffered_max_bytes", "connections", "fetch_connections", "fetches_s")
     return {cell: dict({k: statistics.median(r[k] for r in rounds.values()) for k in keys if all(r.get(k) is not None for r in rounds.values())},
                        rounds=len(rounds)) for cell, rounds in valid(runs).items()}
 
