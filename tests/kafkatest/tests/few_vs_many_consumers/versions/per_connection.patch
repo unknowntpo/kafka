@@ -1,0 +1,2937 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# The version "per_connection": a thread for each connection for fetches,
+# commit ad812bc5c0, as a change of clients/src/main/java on trunk 33ad0889c2.
+# git apply skips these lines.
+
+diff --git a/clients/src/main/java/org/apache/kafka/clients/ClientUtils.java b/clients/src/main/java/org/apache/kafka/clients/ClientUtils.java
+index 9dd72708118..a9408308eb9 100644
+--- a/clients/src/main/java/org/apache/kafka/clients/ClientUtils.java
++++ b/clients/src/main/java/org/apache/kafka/clients/ClientUtils.java
+@@ -22,10 +22,12 @@ import org.apache.kafka.common.config.AbstractConfig;
+ import org.apache.kafka.common.config.ConfigException;
+ import org.apache.kafka.common.config.SaslConfigs;
+ import org.apache.kafka.common.internals.ClusterResourceListeners;
++import org.apache.kafka.common.memory.MemoryPool;
+ import org.apache.kafka.common.metrics.Metrics;
+ import org.apache.kafka.common.metrics.Sensor;
+ import org.apache.kafka.common.network.ChannelBuilder;
+ import org.apache.kafka.common.network.ChannelBuilders;
++import org.apache.kafka.common.network.NetworkReceive;
+ import org.apache.kafka.common.network.Selector;
+ import org.apache.kafka.common.security.JaasContext;
+ import org.apache.kafka.common.security.auth.SecurityProtocol;
+@@ -42,6 +44,7 @@ import java.net.UnknownHostException;
+ import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.List;
++import java.util.Map;
+ import java.util.stream.Collectors;
+ 
+ import static org.apache.kafka.common.utils.Utils.closeQuietly;
+@@ -275,16 +278,48 @@ public final class ClientUtils {
+                                                     HostResolver hostResolver,
+                                                     Sensor throttleTimeSensor,
+                                                     ClientTelemetrySender clientTelemetrySender) {
++        return createNetworkClient(config, bootstrapServers, clientId, clientInstanceId, metrics, metricsGroupPrefix,
++                logContext, apiVersions, time, maxInFlightRequestsPerConnection, requestTimeoutMs, metadata,
++                metadataUpdater, hostResolver, throttleTimeSensor, clientTelemetrySender, MemoryPool.NONE);
++    }
++
++    /**
++     * @param memoryPool where the buffers that responses are read into come from
++     */
++    public static NetworkClient createNetworkClient(AbstractConfig config,
++                                                    List<String> bootstrapServers,
++                                                    String clientId,
++                                                    Uuid clientInstanceId,
++                                                    Metrics metrics,
++                                                    String metricsGroupPrefix,
++                                                    LogContext logContext,
++                                                    ApiVersions apiVersions,
++                                                    Time time,
++                                                    int maxInFlightRequestsPerConnection,
++                                                    int requestTimeoutMs,
++                                                    Metadata metadata,
++                                                    MetadataUpdater metadataUpdater,
++                                                    HostResolver hostResolver,
++                                                    Sensor throttleTimeSensor,
++                                                    ClientTelemetrySender clientTelemetrySender,
++                                                    MemoryPool memoryPool) {
+         ChannelBuilder channelBuilder = null;
+         Selector selector = null;
+ 
+         try {
+             channelBuilder = ClientUtils.createChannelBuilder(config, time, logContext);
+-            selector = new Selector(config.getLong(CommonClientConfigs.CONNECTIONS_MAX_IDLE_MS_CONFIG),
++            // The same settings as Selector(long, Metrics, Time, String, ChannelBuilder, LogContext), plus the pool
++            selector = new Selector(NetworkReceive.UNLIMITED,
++                    config.getLong(CommonClientConfigs.CONNECTIONS_MAX_IDLE_MS_CONFIG),
++                    Selector.NO_FAILED_AUTHENTICATION_DELAY,
+                     metrics,
+                     time,
+                     metricsGroupPrefix,
++                    Map.of(),
++                    true,
++                    false,
+                     channelBuilder,
++                    memoryPool,
+                     logContext);
+             BootstrapConfiguration bootstrapConfiguration = bootstrapConfiguration(config, bootstrapServers);
+ 
+diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractFetch.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractFetch.java
+index 302d54c8f4e..88e4ea09079 100644
+--- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractFetch.java
++++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractFetch.java
+@@ -24,6 +24,7 @@ import org.apache.kafka.clients.Metadata;
+ import org.apache.kafka.clients.NetworkClientUtils;
+ import org.apache.kafka.clients.consumer.Consumer;
+ import org.apache.kafka.common.Cluster;
++import org.apache.kafka.common.KafkaException;
+ import org.apache.kafka.common.Node;
+ import org.apache.kafka.common.TopicPartition;
+ import org.apache.kafka.common.Uuid;
+@@ -32,6 +33,7 @@ import org.apache.kafka.common.internals.IdempotentCloser;
+ import org.apache.kafka.common.message.FetchResponseData;
+ import org.apache.kafka.common.protocol.ApiKeys;
+ import org.apache.kafka.common.protocol.Errors;
++import org.apache.kafka.common.record.internal.MemoryRecords;
+ import org.apache.kafka.common.requests.FetchRequest;
+ import org.apache.kafka.common.requests.FetchResponse;
+ import org.apache.kafka.common.utils.Time;
+@@ -47,14 +49,16 @@ import java.io.Closeable;
+ import java.time.Duration;
+ import java.util.ArrayList;
+ import java.util.Collection;
+-import java.util.Collections;
+ import java.util.HashMap;
+ import java.util.HashSet;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Optional;
+ import java.util.Set;
+-import java.util.function.Predicate;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.Executor;
++import java.util.concurrent.atomic.AtomicReference;
++import java.util.function.BiConsumer;
+ 
+ import static org.apache.kafka.clients.consumer.internals.FetchUtils.requestMetadataUpdate;
+ 
+@@ -77,6 +81,8 @@ public abstract class AbstractFetch implements Closeable {
+     protected final FetchBuffer fetchBuffer;
+     protected final BufferSupplier decompressionBufferSupplier;
+     protected final Set<Integer> nodesWithPendingFetchRequests;
++    // The size of the records in the last fetch response of each node. It is the prefetch limit of that node.
++    private final Map<Integer, Long> lastResponseBytes = new ConcurrentHashMap<>();
+ 
+     private final Map<Integer, FetchSessionHandler> sessionHandlers;
+ 
+@@ -98,8 +104,8 @@ public abstract class AbstractFetch implements Closeable {
+         this.fetchConfig = fetchConfig;
+         this.fetchBuffer = fetchBuffer;
+         this.decompressionBufferSupplier = BufferSupplier.create();
+-        this.sessionHandlers = new HashMap<>();
+-        this.nodesWithPendingFetchRequests = new HashSet<>();
++        this.sessionHandlers = new ConcurrentHashMap<>();
++        this.nodesWithPendingFetchRequests = ConcurrentHashMap.newKeySet();
+         this.metricsManager = metricsManager;
+         this.time = time;
+         this.apiVersions = apiVersions;
+@@ -178,6 +184,12 @@ public abstract class AbstractFetch implements Closeable {
+             final FetchMetricsAggregator metricAggregator = new FetchMetricsAggregator(metricsManager, partitions);
+ 
+             Map<TopicPartition, Metadata.LeaderIdAndEpoch> partitionsWithUpdatedLeaderInfo = new HashMap<>();
++            long responseBytes = 0;
++            // Lets the buffer of this response go back to the pool once every fetch made from it is done with it.
++            // If this method fails before the end, the lease keeps its hold and the buffer is never reused.
++            ReceiveBufferPool receiveBufferPool = receiveBufferPool();
++            ReceiveBufferPool.Lease receiveLease = receiveBufferPool != null ? new ReceiveBufferPool.Lease(receiveBufferPool) : null;
++
+             for (Map.Entry<TopicPartition, FetchResponseData.PartitionData> entry : responseData.entrySet()) {
+                 TopicPartition partition = entry.getKey();
+                 FetchRequest.PartitionData requestData = data.sessionPartitions().get(partition);
+@@ -222,32 +234,53 @@ public abstract class AbstractFetch implements Closeable {
+                         partitionData,
+                         metricAggregator,
+                         fetchOffset);
++                if (receiveLease != null) {
++                    // before the fetch is added to the buffer, where another thread may drain it
++                    if (partitionData.records() instanceof MemoryRecords)
++                        completedFetch.receiveLease(receiveLease, ((MemoryRecords) partitionData.records()).buffer());
++                    else
++                        receiveLease.taint();
++                }
+                 fetchBuffer.add(completedFetch);
++                responseBytes += completedFetch.sizeInBytes;
+             }
+ 
+-            if (!partitionsWithUpdatedLeaderInfo.isEmpty()) {
+-                List<Node> leaderNodes = new ArrayList<>();
+-
+-                for (FetchResponseData.NodeEndpoint e : response.data().nodeEndpoints()) {
+-                    Node node = new Node(e.nodeId(), e.host(), e.port(), e.rack());
++            if (receiveLease != null)
++                receiveLease.release();
+ 
+-                    if (!node.equals(Node.noNode()))
+-                        leaderNodes.add(node);
+-                }
++            lastResponseBytes.put(fetchTarget.id(), responseBytes);
+ 
+-                Set<TopicPartition> updatedPartitions = metadata.updatePartitionLeadership(partitionsWithUpdatedLeaderInfo, leaderNodes);
+-                updatedPartitions.forEach(
+-                    tp -> {
+-                        log.debug("For {}, as the leader was updated, position will be validated.", tp);
+-                        subscriptions.maybeValidatePositionForCurrentLeader(apiVersions, tp, metadata.currentLeader(tp));
+-                    }
+-                );
++            if (!partitionsWithUpdatedLeaderInfo.isEmpty()) {
++                // the consumer network thread owns the metadata
++                if (hasOwnThread(fetchTarget))
++                    runOnNetworkThread(() -> updateLeadership(response, partitionsWithUpdatedLeaderInfo));
++                else
++                    updateLeadership(response, partitionsWithUpdatedLeaderInfo);
+             }
+         } finally {
+             removePendingFetchRequest(fetchTarget, data.metadata().sessionId());
+         }
+     }
+ 
++    private void updateLeadership(FetchResponse response, Map<TopicPartition, Metadata.LeaderIdAndEpoch> partitionsWithUpdatedLeaderInfo) {
++        List<Node> leaderNodes = new ArrayList<>();
++
++        for (FetchResponseData.NodeEndpoint e : response.data().nodeEndpoints()) {
++            Node node = new Node(e.nodeId(), e.host(), e.port(), e.rack());
++
++            if (!node.equals(Node.noNode()))
++                leaderNodes.add(node);
++        }
++
++        Set<TopicPartition> updatedPartitions = metadata.updatePartitionLeadership(partitionsWithUpdatedLeaderInfo, leaderNodes);
++        updatedPartitions.forEach(
++            tp -> {
++                log.debug("For {}, as the leader was updated, position will be validated.", tp);
++                subscriptions.maybeValidatePositionForCurrentLeader(apiVersions, tp, metadata.currentLeader(tp));
++            }
++        );
++    }
++
+     /**
+      * Implements the core logic for a failed fetch response.
+      *
+@@ -331,24 +364,6 @@ public abstract class AbstractFetch implements Closeable {
+         return request;
+     }
+ 
+-    /**
+-     * Return the list of <em>fetchable</em> partitions, which are the list of partitions to which we are subscribed,
+-     * but <em>excluding</em> any partitions for which we still have buffered data. The idea is that since the user
+-     * has yet to process the data for the partition that has already been fetched, we should not go send for more data
+-     * until the previously-fetched data has been processed.
+-     *
+-     * @param buffered The set of partitions we have in our buffer
+-     * @return {@link List} of {@link TopicPartition topic partitions} for which we should fetch data
+-     */
+-    private List<TopicPartition> fetchablePartitions(Set<TopicPartition> buffered) {
+-        // This is the test that returns true if the partition is *not* buffered
+-        Predicate<TopicPartition> isNotBuffered = tp -> !buffered.contains(tp);
+-
+-        // Return all partitions that are in an otherwise fetchable state *and* for which we don't already have some
+-        // messages sitting in our buffer.
+-        return subscriptions.fetchablePartitions(isNotBuffered);
+-    }
+-
+     /**
+      * Determine from which replica to read: the <i>preferred</i> or the <i>leader</i>. The preferred replica is used
+      * iff:
+@@ -392,7 +407,14 @@ public abstract class AbstractFetch implements Closeable {
+         final Cluster cluster = metadata.fetch();
+         Map<Node, FetchSessionHandler.Builder> fetchable = new HashMap<>();
+ 
++        closing = true;
+         sessionHandlers.forEach((fetchTargetNodeId, sessionHandler) -> {
++            Node laneNode = laneNodes.get(fetchTargetNodeId);
++            if (laneNode != null) {
++                // the thread of the connection owns this fetch session, so it closes the session itself
++                laneExecutor(laneNode).execute(() -> closeLaneSession(laneNode, sessionHandler));
++                return;
++            }
+             // set the session handler to notify close. This will set the next metadata request to send close message.
+             sessionHandler.notifyClose();
+ 
+@@ -425,26 +447,32 @@ public abstract class AbstractFetch implements Closeable {
+         long currentTimeMs = time.milliseconds();
+         Map<String, Uuid> topicIds = metadata.topicIds();
+ 
+-        // This is the set of partitions that have buffered data
+-        Set<TopicPartition> buffered = Collections.unmodifiableSet(fetchBuffer.bufferedPartitions());
+-
+-        // This is the list of partitions that are fetchable and have no buffered data
+-        List<TopicPartition> unbuffered = fetchablePartitions(buffered);
+-
+-        if (unbuffered.isEmpty()) {
+-            // If every currently fetchable partition already has buffered data, there is no need to issue
+-            // additional fetch requests. This is a safe point to wake the buffer immediately because progress
+-            // can be made by consuming the buffered data. If no partitions are fetchable at all (for example,
+-            // no assignment yet, invalid positions, or paused), the state will not change until some external
+-            // event occurs, so an immediate wakeup would only busy-loop the caller rather than allowing it
+-            // to remain parked until bounded by other mechanisms (such as heartbeat interval or poll timeout).
+-            boolean canWakeBufferIfNoFetchRequestsToSend = subscriptions.hasFetchablePartitions(tp -> true);
+-            return new FetchRequestPreparationResult(Map.of(), canWakeBufferIfNoFetchRequestsToSend);
++        // This is the data that is buffered and not yet consumed, for each partition that has such data
++        Map<TopicPartition, FetchBuffer.BufferedState> buffered = fetchBuffer.bufferedStates();
++
++        // With prefetch, a partition that has buffered data is a candidate too. Without it, only the partitions
++        // that have no buffered data are candidates.
++        List<TopicPartition> fetchablePartitions = prefetch()
++                ? subscriptions.fetchablePartitions(tp -> true)
++                : subscriptions.fetchablePartitions(tp -> !buffered.containsKey(tp));
++
++        if (fetchablePartitions.isEmpty()) {
++            // If no partitions are fetchable at all (for example, no assignment yet, invalid positions, or
++            // paused), the state will not change until some external event occurs, so an immediate wakeup
++            // would only busy-loop the caller rather than allowing it to remain parked until bounded by other
++            // mechanisms (such as heartbeat interval or poll timeout).
++            return new FetchRequestPreparationResult(Map.of(), false);
+         }
+ 
+-        Set<Integer> bufferedNodes = bufferedNodes(buffered, currentTimeMs);
++        Set<Integer> blockedNodes = prefetchBlockedNodes(buffered, currentTimeMs);
+ 
+-        for (TopicPartition partition : unbuffered) {
++        Throwable failure = laneFailure.getAndSet(null);
++        if (failure != null)
++            throw new KafkaException("Fetching over a connection with its own thread failed", failure);
++        // The partitions of each connection that has a thread of its own, found in this pass
++        Map<Node, List<TopicPartition>> lanes = new HashMap<>();
++
++        for (TopicPartition partition : fetchablePartitions) {
+             ConsumerSubscriptionState.FetchPosition position = positionForPartition(partition);
+             Optional<Node> nodeOpt = maybeNodeForPosition(partition, position, currentTimeMs);
+ 
+@@ -453,7 +481,9 @@ public abstract class AbstractFetch implements Closeable {
+ 
+             Node node = nodeOpt.get();
+ 
+-            if (isUnavailable(node)) {
++            if (hasOwnThread(node)) {
++                lanes.computeIfAbsent(node, n -> new ArrayList<>()).add(partition);
++            } else if (isUnavailable(node)) {
+                 maybeThrowAuthFailure(node);
+ 
+                 // If we try to send during the reconnect backoff window, then the request is just
+@@ -462,11 +492,11 @@ public abstract class AbstractFetch implements Closeable {
+             } else if (nodesWithPendingFetchRequests.contains(node.id())) {
+                 // If there's already an inflight request for this node, don't issue another request.
+                 log.trace("Skipping fetch for partition {} because previous request to {} has not been processed", partition, node);
+-            } else if (bufferedNodes.contains(node.id())) {
+-                // While a node has buffered data, don't fetch other partition data from it. Because the buffered
+-                // partitions are not included in the fetch request, those partitions will be inadvertently dropped
+-                // from the broker fetch session cache. In some cases, that could lead to the entire fetch session
+-                // being evicted.
++            } else if (blockedNodes.contains(node.id())) {
++                // Every request to a node includes all of its fetchable partitions. A partition that is left
++                // out is dropped from the broker fetch session cache, and in some cases that could lead to the
++                // entire fetch session being evicted. So a node gets no request while one of its buffered
++                // partitions cannot be prefetched, or while its buffered data is over the prefetch limit.
+                 log.trace("Skipping fetch for partition {} because its leader node {} hosts buffered partitions", partition, node);
+             } else {
+                 // if there is a leader and no in-flight requests, issue a new fetch
+@@ -475,25 +505,63 @@ public abstract class AbstractFetch implements Closeable {
+                     return fetchSessionHandler.newBuilder();
+                 });
+                 Uuid topicId = topicIds.getOrDefault(partition.topic(), Uuid.ZERO_UUID);
++                // A prefetch continues after the buffered data. Otherwise the fetch starts at the consumed
++                // position, and buffered data that arrives later continues from it again.
++                FetchBuffer.BufferedState bufferedState = buffered.get(partition);
++                long fetchOffset = bufferedState != null ? bufferedState.prefetchOffset : position.offset;
++                if (bufferedState == null)
++                    fetchBuffer.clearPrefetchInvalidated(partition);
+                 FetchRequest.PartitionData partitionData = new FetchRequest.PartitionData(topicId,
+-                        position.offset,
++                        fetchOffset,
+                         FetchRequest.INVALID_LOG_START_OFFSET,
+                         fetchConfig.fetchSize,
+                         position.currentLeader.epoch,
+                         Optional.empty());
+                 builder.add(partition, partitionData);
+ 
+-                log.debug("Added {} fetch request for partition {} at position {} to node {}", fetchConfig.isolationLevel,
+-                        partition, position, node);
++                log.debug("Added {} fetch request for partition {} at offset {} and position {} to node {}",
++                        fetchConfig.isolationLevel, partition, fetchOffset, position, node);
++            }
++        }
++
++        publishLanes(lanes, buffered);
++
++        // If no request can be sent but a fetchable partition has buffered data, this is a safe point to wake
++        // the buffer immediately because progress can be made by consuming the buffered data. If nothing is
++        // buffered and every partition was skipped (for example, due to reconnect backoff or an in-flight
++        // request), the state will only change over time. An immediate wakeup would therefore just busy-loop
++        // the caller instead of respecting its normal backoff.
++        boolean hasConsumableBufferedData = false;
++        for (TopicPartition partition : buffered.keySet()) {
++            if (subscriptions.isFetchable(partition)) {
++                hasConsumableBufferedData = true;
++                break;
+             }
+         }
++        return new FetchRequestPreparationResult(convert(fetchable), fetchable.isEmpty() && hasConsumableBufferedData);
++    }
++
++    /**
++     * Whether the next fetch for a partition may be sent while earlier data of the partition is still buffered.
++     * Without it, a node gets no fetch request while any of its partitions has buffered data.
++     *
++     * <p>
++     *
++     * This is not the same as {@code AsyncKafkaConsumer#sendPrefetches}. That method sends fetch requests before
++     * {@code poll()} returns records, and those requests follow the rules of this class too.
++     */
++    protected boolean prefetch() {
++        return true;
++    }
+ 
+-        // If every fetchable-but-unbuffered partition was skipped (for example, due to reconnect backoff,
+-        // an in-flight request, or its node already hosting buffered partitions), the state will only
+-        // change over time. An immediate wakeup would therefore just busy-loop the caller instead of
+-        // respecting its normal backoff. This case is only relevant when fetchable partitions exist but
+-        // the resulting request map is empty; otherwise the caller ignores this flag.
+-        return new FetchRequestPreparationResult(convert(fetchable), false);
++    /**
++     * The pool that the network client reads fetch responses into. The buffer of a response goes back to it once
++     * every {@link CompletedFetch} of the response was read to its end and no record handed out points into it.
++     *
++     * @return the pool, or null if the network client allocates a new buffer for every response
++     */
++    protected ReceiveBufferPool receiveBufferPool() {
++        return null;
+     }
+ 
+     /**
+@@ -581,7 +649,7 @@ public abstract class AbstractFetch implements Closeable {
+ 
+         // Use the preferred read replica if set, otherwise the partition's leader
+         Node node = selectReadReplica(partition, leaderOpt.get(), currentTimeMs);
+-        return Optional.of(node);
++        return Optional.of(laneNode(node, partition));
+     }
+ 
+     /**
+@@ -633,26 +701,330 @@ public abstract class AbstractFetch implements Closeable {
+      * Otherwise, its node would end up in the set of nodes with buffered data and no fetch would be requested.
+      * </p>
+      *
+-     * @param partitions Buffered partitions
++     * <p>
++     * A node is skipped while one of its buffered partitions cannot be prefetched. It is also skipped while the
++     * buffered data of its partitions is larger than its last fetch response. So the amount of data that waits
++     * for the application follows the size of the responses, and it is about two responses per node.
++     * </p>
++     *
++     * @param buffered Buffered data for each partition
+      * @param currentTimeMs Current timestamp
+      *
+-     * @return Set of zero or more IDs for leader nodes of buffered partitions
++     * @return Set of zero or more IDs for nodes that are skipped
+      */
+-    private Set<Integer> bufferedNodes(Set<TopicPartition> partitions, long currentTimeMs) {
++    private Set<Integer> prefetchBlockedNodes(Map<TopicPartition, FetchBuffer.BufferedState> buffered, long currentTimeMs) {
+         Set<Integer> ids = new HashSet<>();
++        Map<Integer, Long> bufferedBytes = new HashMap<>();
+ 
+-        for (TopicPartition partition : partitions) {
++        for (Map.Entry<TopicPartition, FetchBuffer.BufferedState> entry : buffered.entrySet()) {
++            TopicPartition partition = entry.getKey();
+             if (!subscriptions.isFetchable(partition))
+                 continue;
+ 
+             ConsumerSubscriptionState.FetchPosition position = positionForPartition(partition);
+             Optional<Node> nodeOpt = maybeNodeForPosition(partition, position, currentTimeMs);
+-            nodeOpt.ifPresent(node -> ids.add(node.id()));
++            if (nodeOpt.isEmpty())
++                continue;
++
++            int nodeId = nodeOpt.get().id();
++            FetchBuffer.BufferedState state = entry.getValue();
++            if (!prefetch() || !state.eligible)
++                ids.add(nodeId);
++            else if (bufferedBytes.merge(nodeId, state.bytes, Long::sum) > lastResponseBytes.getOrDefault(nodeId, 0L))
++                ids.add(nodeId);
+         }
+ 
+         return ids;
+     }
+ 
++    // Measurement switch: the number of fetch connections to each broker, each with a thread of its own. With 0
++    // the consumer network thread fetches over the one connection of the broker, as without this switch.
++    static final int FETCH_CONNECTIONS = Math.max(0, Integer.getInteger("c3x.connections", 0));
++    private static final int LANE_ID_STRIDE = 10_000_000;
++
++    // Used by the consumer network thread only: the node of each connection, by the id of that node
++    private final Map<Integer, Node> laneNodes = new HashMap<>();
++    // Written by the consumer network thread, read by the threads of the connections. A list never changes.
++    private final Map<Integer, List<TopicPartition>> lanePartitions = new ConcurrentHashMap<>();
++    // Connections that were asked to start and have not looked yet
++    private final Set<Integer> kicked = ConcurrentHashMap.newKeySet();
++    // A failure on the thread of a connection. The next pass of the consumer network thread reports it.
++    private final AtomicReference<Throwable> laneFailure = new AtomicReference<>();
++    private volatile boolean closing;
++
++    private boolean hasOwnThread(Node node) {
++        return node.id() <= -LANE_ID_STRIDE;
++    }
++
++    /** The connection of a node id, 1 and up. */
++    static int laneOf(int nodeId) {
++        return (-nodeId - 2) / LANE_ID_STRIDE;
++    }
++
++    /**
++     * Spreads the partitions of a broker over its fetch connections. A connection is a {@link Node} with its own id
++     * and the address of the broker, so it has its own fetch session, in-flight request and prefetch limit. A
++     * partition always uses the same connection to a broker.
++     */
++    private Node laneNode(Node node, TopicPartition partition) {
++        if (FETCH_CONNECTIONS == 0 || !hasLaneThreads() || node.id() < 0)
++            return node;
++        int id = -((1 + partition.partition() % FETCH_CONNECTIONS) * LANE_ID_STRIDE + node.id() + 2);
++        Node laneNode = laneNodes.get(id);
++        if (laneNode == null || !laneNode.host().equals(node.host()) || laneNode.port() != node.port()) {
++            laneNode = new Node(id, node.host(), node.port(), node.rack());
++            laneNodes.put(id, laneNode);
++        }
++        return laneNode;
++    }
++
++    /** Whether the fetch connections have threads of their own. */
++    protected boolean hasLaneThreads() {
++        return false;
++    }
++
++    /** Throws if the thread of the connection has stopped. The application must not wait for data that never comes. */
++    protected void checkLane(Node laneNode) {
++    }
++
++    /** Runs tasks on the thread of the connection. Get it on the consumer network thread or on that thread. */
++    protected Executor laneExecutor(Node laneNode) {
++        throw new UnsupportedOperationException();
++    }
++
++    /** Sends the request over the connection. Called on its thread, and the handler runs on that thread. */
++    protected void sendOnLane(Node laneNode, FetchRequest.Builder request, BiConsumer<ClientResponse, Throwable> handler) {
++        throw new UnsupportedOperationException();
++    }
++
++    /** Runs the task on the consumer network thread. Safe to call from any thread. */
++    protected void runOnNetworkThread(Runnable task) {
++        task.run();
++    }
++
++    /**
++     * Called on the consumer network thread. Tells every connection which partitions it has, and starts the
++     * connections that have no request in flight and may send one.
++     */
++    private void publishLanes(Map<Node, List<TopicPartition>> lanes, Map<TopicPartition, FetchBuffer.BufferedState> buffered) {
++        Set<Integer> current = new HashSet<>();
++        for (Map.Entry<Node, List<TopicPartition>> entry : lanes.entrySet()) {
++            Node laneNode = entry.getKey();
++            int id = laneNode.id();
++            current.add(id);
++            checkLane(laneNode);
++            if (!entry.getValue().equals(lanePartitions.get(id)))
++                lanePartitions.put(id, List.copyOf(entry.getValue()));
++            // The same rule as on the thread of the connection, on a snapshot from a moment ago. That thread
++            // decides again. A connection that should wait for room but is not registered at the gate (after an
++            // error, for example) is started too, so that it registers.
++            if (!nodesWithPendingFetchRequests.contains(id)
++                    && mayStart(id, lookAtLane(id, buffered).state)
++                    && kicked.add(id)) {   // one start at a time: the thread may be busy decoding
++                laneExecutor(laneNode).execute(() -> {
++                    kicked.remove(id);
++                    laneFetch(laneNode);
++                });
++            }
++        }
++        for (Integer id : lanePartitions.keySet()) {
++            if (!current.contains(id))
++                lanePartitions.put(id, List.of());
++        }
++    }
++
++    private boolean mayStart(int laneId, LaneState state) {
++        return state == LaneState.SEND
++                || (state == LaneState.WAIT_FOR_ROOM && !fetchBuffer.laneGate().isWaiting(laneId));
++    }
++
++    /**
++     * Called on the thread of the connection. Sends the connection's next fetch request, unless one
++     * is in flight or the rule in {@link #lookAtLane} says there is nothing to send. Returns whether it sent.
++     *
++     * <p>Who asks the connection to look again after it sent nothing:
++     * <ul>
++     *   <li>It waits for room: the application thread, through {@link FetchLaneGate}, as soon as it has
++     *       consumed buffered data.</li>
++     *   <li>Every other change (pause, resume, seek, assignment, leader, error): the consumer network thread,
++     *       from {@link #publishLanes}, which looks at every connection on each poll event. It also
++     *       asks a connection that should wait for room but is not registered at the gate.</li>
++     *   <li>A change that came while this method was deciding: this method itself, by its second look.</li>
++     * </ul>
++     * All of them only ask. The decision is always made here, on the thread of the connection.
++     * This relies on a partition never moving between two connections of the same broker: a look that uses a partition list from a moment ago is then harmless.
++     */
++    private boolean laneFetch(Node laneNode) {
++        final int id = laneNode.id();
++        if (closing || !nodesWithPendingFetchRequests.add(id))
++            return false;
++        // this is a new decision; a wait from an earlier one is over
++        fetchBuffer.laneGate().forget(id);
++        boolean sent = false;
++        try {
++            LaneView view = lookAtLane(id, fetchBuffer.bufferedStates());
++            if (view.state == LaneState.SEND) {
++                FetchSessionHandler.FetchRequestData data = buildLaneRequest(laneNode, view);
++                FetchRequest.Builder request = createFetchRequest(laneNode, data);
++                sendOnLane(laneNode, request, (response, error) -> {
++                    boolean again = false;
++                    try {
++                        if (error != null) {
++                            // No new request here: a connection that fails would be tried again without a pause.
++                            handleFetchFailure(laneNode, data, error);
++                        } else {
++                            handleFetchSuccess(laneNode, data, response);
++                            // After an error for the whole response (a fetch session error) the consumer
++                            // network thread starts the connection again; the cause may need a metadata update.
++                            again = ((FetchResponse) response.responseBody()).error() == Errors.NONE;
++                        }
++                    } catch (Throwable t) {
++                        laneFailure.compareAndSet(null, t);
++                    }
++                    if (again)
++                        laneFetch(laneNode);
++                });
++                sent = true;
++            } else {
++                // While the id was in the set, the consumer network thread saw "request in flight" and did
++                // not start this connection. So take the id out first and then look once more: a change that
++                // came during the decision above is then seen either by that thread or here.
++                nodesWithPendingFetchRequests.remove(id);
++                if (view.state == LaneState.WAIT_FOR_ROOM) {
++                    fetchBuffer.laneGate().waitForRoom(id, laneWaiter(laneNode));   // looks once more itself
++                } else if (view.state == LaneState.NOTHING_TO_FETCH
++                        && lookAtLane(id, fetchBuffer.bufferedStates()).state != LaneState.NOTHING_TO_FETCH) {
++                    laneExecutor(laneNode).execute(() -> laneFetch(laneNode));
++                }
++            }
++        } catch (Throwable t) {
++            laneFailure.compareAndSet(null, t);
++        } finally {
++            if (!sent)
++                nodesWithPendingFetchRequests.remove(id);   // for the exception path; otherwise already removed
++        }
++        if (!sent)
++            fetchBuffer.wakeup();
++        return sent;
++    }
++
++    /**
++     * What the gate needs to start this connection: the rule, and a task for the connection's own thread.
++     * Made for each wait, from the node the connection has now (the address of a broker can change).
++     */
++    private FetchLaneGate.Waiter laneWaiter(Node laneNode) {
++        final Executor lane = laneExecutor(laneNode);
++        return new FetchLaneGate.Waiter() {
++            // Both run on the application thread too, inside poll. They must not throw there: records that
++            // poll has already collected would be lost. A failure is reported like any failure of the connection.
++            @Override
++            public boolean hasRoom() {
++                try {
++                    return lookAtLane(laneNode.id(), fetchBuffer.bufferedStates()).state != LaneState.WAIT_FOR_ROOM;
++                } catch (Throwable t) {
++                    laneFailure.compareAndSet(null, t);
++                    return false;
++                }
++            }
++
++            @Override
++            public void lookAgain() {
++                try {
++                    lane.execute(() -> laneFetch(laneNode));
++                } catch (Throwable t) {
++                    laneFailure.compareAndSet(null, t);
++                }
++            }
++        };
++    }
++
++    private enum LaneState { SEND, WAIT_FOR_ROOM, NOTHING_TO_FETCH }
++
++    /** What {@link #lookAtLane} saw. Not kept: the next look may see something else. */
++    private static final class LaneView {
++        final LaneState state;
++        final List<TopicPartition> partitions;
++        final ConsumerSubscriptionState.FetchPosition[] positions;   // null: not fetchable now
++        final Map<TopicPartition, FetchBuffer.BufferedState> buffered;
++
++        LaneView(LaneState state, List<TopicPartition> partitions, ConsumerSubscriptionState.FetchPosition[] positions,
++                 Map<TopicPartition, FetchBuffer.BufferedState> buffered) {
++            this.state = state;
++            this.partitions = partitions;
++            this.positions = positions;
++            this.buffered = buffered;
++        }
++    }
++
++    /**
++     * The one rule for whether a connection may send its next request, given what is buffered. No side
++     * effects; safe on any thread.
++     * The rule is that of {@link #prepareFetchRequests()} and {@link #prefetchBlockedNodes}: only partitions
++     * that can be fetched now count; the connection waits for room while more than its budget is buffered or
++     * while one of its partitions may not be prefetched (every request must cover the whole fetch session).
++     */
++    private LaneView lookAtLane(int laneId, Map<TopicPartition, FetchBuffer.BufferedState> buffered) {
++        List<TopicPartition> partitions = lanePartitions.getOrDefault(laneId, List.of());
++        if (partitions.isEmpty())
++            return new LaneView(LaneState.NOTHING_TO_FETCH, partitions, null, null);
++        long budget = lastResponseBytes.getOrDefault(laneId, 0L);
++        long bufferedBytes = 0;
++        ConsumerSubscriptionState.FetchPosition[] positions = new ConsumerSubscriptionState.FetchPosition[partitions.size()];
++        boolean any = false;
++        for (int i = 0; i < positions.length; i++) {
++            // null: paused, revoked or without a valid position since the consumer network thread last looked
++            positions[i] = subscriptions.fetchablePositionOrNull(partitions.get(i));
++            if (positions[i] == null)
++                continue;
++            any = true;
++            FetchBuffer.BufferedState bufferedState = buffered.get(partitions.get(i));
++            if (bufferedState != null) {
++                bufferedBytes += bufferedState.bytes;
++                if (!bufferedState.eligible || bufferedBytes > budget)
++                    return new LaneView(LaneState.WAIT_FOR_ROOM, partitions, positions, buffered);
++            }
++        }
++        return new LaneView(any ? LaneState.SEND : LaneState.NOTHING_TO_FETCH, partitions, positions, buffered);
++    }
++
++    /** Called on the thread of the connection, for a view whose state is SEND. */
++    private FetchSessionHandler.FetchRequestData buildLaneRequest(Node laneNode, LaneView view) {
++        Map<String, Uuid> topicIds = metadata.topicIds();
++        FetchSessionHandler.Builder builder = sessionHandlers.computeIfAbsent(laneNode.id(), n -> new FetchSessionHandler(logContext, n)).newBuilder();
++        for (int i = 0; i < view.positions.length; i++) {
++            if (view.positions[i] == null)
++                continue;
++            TopicPartition partition = view.partitions.get(i);
++            FetchBuffer.BufferedState bufferedState = view.buffered.get(partition);
++            if (bufferedState == null)
++                fetchBuffer.clearPrefetchInvalidated(partition);
++            builder.add(partition, new FetchRequest.PartitionData(topicIds.getOrDefault(partition.topic(), Uuid.ZERO_UUID),
++                    bufferedState != null ? bufferedState.prefetchOffset : view.positions[i].offset,
++                    FetchRequest.INVALID_LOG_START_OFFSET,
++                    fetchConfig.fetchSize,
++                    view.positions[i].currentLeader.epoch,
++                    Optional.empty()));
++        }
++        return builder.build();
++    }
++
++    /** Called on the thread of the connection, when the consumer closes. */
++    private void closeLaneSession(Node laneNode, FetchSessionHandler handler) {
++        try {
++            handler.notifyClose();
++            FetchSessionHandler.FetchRequestData data = handler.newBuilder().build();
++            FetchRequest.Builder request = createFetchRequest(laneNode, data);
++            sendOnLane(laneNode, request, (response, error) -> {
++                if (error != null)
++                    handleCloseFetchSessionFailure(laneNode, data, error);
++                else
++                    handleCloseFetchSessionSuccess(laneNode, data, response);
++            });
++        } catch (Throwable t) {
++            log.debug("Unable to send a close message for the fetch session of node {}", laneNode, t);
++        }
++    }
++
+     // Visible for testing
+     protected FetchSessionHandler sessionHandler(int node) {
+         return sessionHandlers.get(node);
+diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AsyncKafkaConsumer.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AsyncKafkaConsumer.java
+index a8460b69ab1..e824917f14d 100644
+--- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AsyncKafkaConsumer.java
++++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AsyncKafkaConsumer.java
+@@ -385,6 +385,8 @@ public class AsyncKafkaConsumer<K, V> implements ConsumerDelegate<K, V> {
+      * two threads and is thus designed to be thread-safe.
+      */
+     private final FetchBuffer fetchBuffer;
++    // Decodes received fetches on its own threads. Null if the records are decoded on the application thread.
++    private final FetchPredecoder<K, V> fetchPredecoder;
+     private final FetchCollector<K, V> fetchCollector;
+     private final ConsumerInterceptors<K, V> interceptors;
+     private final IsolationLevel isolationLevel;
+@@ -519,6 +521,9 @@ public class AsyncKafkaConsumer<K, V> implements ConsumerDelegate<K, V> {
+ 
+             // This FetchBuffer is shared between the application and network threads.
+             this.fetchBuffer = new FetchBuffer(logContext);
++            this.fetchPredecoder = FetchPredecoder.maybeCreate(fetchConfig, deserializers);
++            if (fetchPredecoder != null)
++                fetchBuffer.setAddListener(fetchPredecoder::submit);
+             this.positionsValidator = new PositionsValidator(logContext, time, subscriptions, metadata);
+             final Supplier<NetworkClientDelegate> networkClientDelegateSupplier = NetworkClientDelegate.supplier(time,
+                     logContext,
+@@ -531,7 +536,8 @@ public class AsyncKafkaConsumer<K, V> implements ConsumerDelegate<K, V> {
+                     clientTelemetryReporter.map(ClientTelemetryReporter::telemetrySender).orElse(null),
+                     backgroundEventHandler,
+                     false,
+-                    asyncConsumerMetrics
++                    asyncConsumerMetrics,
++                    true
+             );
+             this.offsetCommitCallbackInvoker = new OffsetCommitCallbackInvoker(interceptors);
+             this.groupMetadata.set(initializeGroupMetadata(config, groupRebalanceConfig));
+@@ -635,6 +641,7 @@ public class AsyncKafkaConsumer<K, V> implements ConsumerDelegate<K, V> {
+         this.subscriptions = subscriptions;
+         this.clientId = clientId;
+         this.fetchBuffer = fetchBuffer;
++        this.fetchPredecoder = null;
+         this.fetchCollector = fetchCollector;
+         this.fetchMetricsManager = fetchMetricsManager;
+         this.rebalanceCallbackMetricsManager = rebalanceCallbackMetricsManager;
+@@ -680,6 +687,7 @@ public class AsyncKafkaConsumer<K, V> implements ConsumerDelegate<K, V> {
+         this.clientId = config.getString(ConsumerConfig.CLIENT_ID_CONFIG);
+         this.autoCommitEnabled = config.getBoolean(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG);
+         this.fetchBuffer = new FetchBuffer(logContext);
++        this.fetchPredecoder = null;
+         this.isolationLevel = IsolationLevel.READ_UNCOMMITTED;
+         this.time = time;
+         this.metrics = new Metrics(time);
+@@ -1678,6 +1686,8 @@ public class AsyncKafkaConsumer<K, V> implements ConsumerDelegate<K, V> {
+         closeQuietly(fetchMetricsManager, "consumer fetch metrics", firstException);
+         closeQuietly(rebalanceCallbackMetricsManager, "consumer rebalance callback metrics");
+         closeQuietly(metrics, "consumer metrics", firstException);
++        // after the network thread, which drains the buffered fetches and so waits for running decodes
++        closeQuietly(fetchPredecoder, "consumer fetch decoder", firstException);
+         closeQuietly(deserializers, "consumer deserializers", firstException);
+         clientTelemetryReporter.ifPresent(reporter -> closeQuietly(reporter, "async consumer telemetry reporter", firstException));
+ 
+diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/CompletedFetch.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/CompletedFetch.java
+index 592d853bce8..41cabed237d 100644
+--- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/CompletedFetch.java
++++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/CompletedFetch.java
+@@ -27,10 +27,13 @@ import org.apache.kafka.common.errors.SerializationException;
+ import org.apache.kafka.common.header.Headers;
+ import org.apache.kafka.common.header.internals.RecordHeaders;
+ import org.apache.kafka.common.message.FetchResponseData;
++import org.apache.kafka.common.protocol.Errors;
+ import org.apache.kafka.common.record.TimestampType;
+ import org.apache.kafka.common.record.internal.ControlRecordType;
++import org.apache.kafka.common.record.internal.DefaultRecordBatch;
+ import org.apache.kafka.common.record.internal.Record;
+ import org.apache.kafka.common.record.internal.RecordBatch;
++import org.apache.kafka.common.record.internal.Records;
+ import org.apache.kafka.common.requests.FetchRequest;
+ import org.apache.kafka.common.requests.FetchResponse;
+ import org.apache.kafka.common.serialization.Deserializer;
+@@ -42,6 +45,7 @@ import org.slf4j.Logger;
+ import java.io.Closeable;
+ import java.nio.ByteBuffer;
+ import java.util.ArrayList;
++import java.util.Arrays;
+ import java.util.Collections;
+ import java.util.Comparator;
+ import java.util.HashSet;
+@@ -50,11 +54,20 @@ import java.util.List;
+ import java.util.Optional;
+ import java.util.PriorityQueue;
+ import java.util.Set;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.locks.LockSupport;
+ 
+ /**
+  * {@link CompletedFetch} represents a {@link RecordBatch batch} of {@link Record records} that was returned from the
+  * broker via a {@link FetchRequest}. It contains logic to maintain state between calls to
+  * {@link #fetchRecords(FetchConfig, Deserializers, int)}.
++ *
++ * <p>The records may be decoded ahead of the application thread by a {@link FetchPredecoder} thread, see
++ * {@link #predecode(FetchConfig, Deserializers, BufferSupplier)}. The decode state (the iterators, the current
++ * batch and record, the offsets of the decode, the kept error and the decoded records) is used by one thread at a
++ * time, the owner. The owner changes only through {@code owner}, which also makes the writes of the old owner
++ * visible to the new one. The application thread reads its own copy of the position ({@code appNextFetchOffset},
++ * {@code appLastEpoch} and {@code appExhausted}), so it never reads the decode state while a decoder writes it.
+  */
+ public class CompletedFetch {
+ 
+@@ -74,14 +87,66 @@ public class CompletedFetch {
+     private RecordBatch currentBatch;
+     private Record lastRecord;
+     private CloseableIterator<Record> records;
++    // True if the records of magic v2 batches may be read into one reused Record, see fetchRecords
++    private boolean reuseRecords;
++    // The array that compressed batches of this fetch are decompressed into, when nothing points into it any more
++    private byte[] decompressionArray;
+     private Exception cachedRecordException = null;
+     private boolean corruptLastRecord = false;
+     private long nextFetchOffset;
+     private Optional<Integer> lastEpoch;
++    // Set by the thread that drains this fetch. A running decode stops at the next record when it sees it.
+     private volatile boolean isConsumed = false;
+     private boolean exhausted = false;
+     private boolean initialized = false;
+ 
++    // The owner of the decode state: nobody yet (IDLE), a decoder thread (DECODING), the application thread
++    // after a decoder has finished (DONE), or the application thread (APP).
++    private static final int IDLE = 0;
++    private static final int DECODING = 1;
++    private static final int DONE = 2;
++    private static final int APP = 3;
++    private final AtomicInteger owner = new AtomicInteger(IDLE);
++    // Records decoded by a decoder thread and not yet handed out. Null when there are none.
++    private List<ConsumerRecord<?, ?>> predecoded;
++    // predecodedBytes[i] is the value of bytesRead after the decoder decoded predecoded.get(i)
++    private int[] predecodedBytes;
++    // The number of predecoded records already handed out. Only the application thread uses it.
++    private int predecodedPos;
++    // An error that is not a KafkaException, such as an Error, found by a decoder thread. It is a RuntimeException
++    // or an Error. The application thread throws it when it reaches that record, as it would have if it had decoded
++    // the records itself.
++    private Throwable deferredException;
++    // The position as the application thread sees it. These lag behind the decode state while predecoded
++    // records wait. Only the application thread uses them, after the constructor.
++    private long appNextFetchOffset;
++    private Optional<Integer> appLastEpoch = Optional.empty();
++    private boolean appExhausted;
++
++    // The buffer of the response may go back to the pool only if no object that outlives this fetch points into
++    // it: no record, header or exception that was handed out. Records decoded by the reusing iterator keep
++    // copies of their key and value, but their headers point into the records. Records of the streaming iterator
++    // may point into the response with their key, value and headers.
++    //
++    // True once something that was handed out may point into the bytes of the response. Only the thread that
++    // reads the records uses it.
++    private boolean responseMayBeReferenced;
++    // True once the application thread has taken all records and nothing that was handed out points into the
++    // response. It is set by the application thread and read by the thread that drains this fetch, which at close
++    // is the network thread, so it is volatile.
++    private volatile boolean responseReusable;
++    // Gives the buffer of the response back to the pool. Null if the response is not from a pool.
++    private ReceiveBufferPool.Lease receiveLease;
++
++    private volatile Runnable onDrained;
++
++    /** The offset right after the last batch of this response. A prefetch for this partition continues here. */
++    final long prefetchOffset;
++    /** The size of the records of this response. It counts against the prefetch limit while they are buffered. */
++    final int sizeInBytes;
++    /** True if the next fetch for this partition may be sent before this response has been consumed. */
++    final boolean prefetchEligible;
++
+     CompletedFetch(Logger log,
+                    ConsumerSubscriptionState subscriptions,
+                    BufferSupplier decompressionBufferSupplier,
+@@ -97,17 +162,37 @@ public class CompletedFetch {
+         this.metricAggregator = metricAggregator;
+         this.batches = FetchResponse.recordsOrFail(partitionData).batches().iterator();
+         this.nextFetchOffset = fetchOffset;
++        this.appNextFetchOffset = fetchOffset;
+         this.lastEpoch = Optional.empty();
+         this.abortedProducerIds = new HashSet<>();
+         this.abortedTransactions = abortedTransactions(partitionData);
++
++        Records fetchedRecords = FetchResponse.recordsOrFail(partitionData);
++        long endOffset = fetchOffset;
++        boolean scanned = true;
++        try {
++            for (RecordBatch batch : fetchedRecords.batches())
++                endOffset = batch.nextOffset();
++        } catch (RuntimeException e) {
++            // Invalid data must be reported to the application when it is consumed, so it is not raised here.
++            // No prefetch is sent past data that cannot be scanned.
++            scanned = false;
++        }
++        this.prefetchOffset = endOffset;
++        this.sizeInBytes = fetchedRecords.sizeInBytes();
++        this.prefetchEligible = scanned
++                && partitionData.errorCode() == Errors.NONE.code()
++                && endOffset > fetchOffset
++                && !FetchResponse.isPreferredReplica(partitionData)
++                && !FetchResponse.isDivergingEpoch(partitionData);
+     }
+ 
+     long nextFetchOffset() {
+-        return nextFetchOffset;
++        return appNextFetchOffset;
+     }
+ 
+     Optional<Integer> lastEpoch() {
+-        return lastEpoch;
++        return appLastEpoch;
+     }
+ 
+     boolean isInitialized() {
+@@ -123,7 +208,20 @@ public class CompletedFetch {
+     }
+ 
+     boolean isExhausted() {
+-        return exhausted;
++        return appExhausted;
++    }
++
++    /**
++     * Makes this fetch one part of the response that the lease tracks. Call it before the fetch is shared with
++     * other threads. {@link #drain()} releases the part.
++     *
++     * @param responseBytes the bytes of the records of this fetch, which are part of the response
++     */
++    void receiveLease(ReceiveBufferPool.Lease lease, ByteBuffer responseBytes) {
++        lease.attach(responseBytes);
++        synchronized (this) {
++            this.receiveLease = lease;
++        }
+     }
+ 
+ 
+@@ -135,6 +233,11 @@ public class CompletedFetch {
+         metricAggregator.record(partition, bytes, records);
+     }
+ 
++    /** Sets a callback for the moment the data of this fetch stops counting as buffered. It must not block. */
++    void onDrained(Runnable onDrained) {
++        this.onDrained = onDrained;
++    }
++
+     /**
+      * Draining a {@link CompletedFetch} will signal that the data has been consumed and the underlying resources
+      * are closed. This is somewhat analogous to {@link Closeable#close() closing}, though no error will result if a
+@@ -143,9 +246,24 @@ public class CompletedFetch {
+      */
+     void drain() {
+         if (!isConsumed) {
++            // Set first, so that a running decode stops at the next record.
++            this.isConsumed = true;
++            Runnable drained = onDrained;
++            if (drained != null)
++                drained.run();
++            // Wait for a running decode. The response must not go back to the pool while a decoder reads it.
++            takeOwnership();
+             maybeCloseRecordStream();
+             cachedRecordException = null;
+-            this.isConsumed = true;
++            deferredException = null;
++            releaseResponse();
++            if (predecoded != null) {
++                // Count only the records that were handed out, as if the application thread had decoded them.
++                recordsRead = predecodedPos;
++                bytesRead = predecodedPos == 0 ? 0 : predecodedBytes[predecodedPos - 1];
++                predecoded = null;
++                predecodedBytes = null;
++            }
+             recordAggregatedMetrics(bytesRead, recordsRead);
+ 
+             // we move the partition to the end if we received some bytes. This way, it's more likely that partitions
+@@ -155,6 +273,82 @@ public class CompletedFetch {
+         }
+     }
+ 
++    /**
++     * Makes the calling thread the owner of the decode state. If a decoder thread is decoding this fetch, this
++     * waits until it is done. Called by the application thread, and by the thread that drains this fetch.
++     */
++    private void takeOwnership() {
++        if (owner.get() == IDLE && owner.compareAndSet(IDLE, APP))
++            return;
++        if (owner.get() != DECODING)
++            return;
++        // An interrupt would make parkNanos return at once, so it is cleared while waiting and set again after.
++        boolean interrupted = Thread.interrupted();
++        while (owner.get() == DECODING) {
++            LockSupport.parkNanos(this, 100_000L);
++            interrupted |= Thread.interrupted();
++        }
++        if (interrupted)
++            Thread.currentThread().interrupt();
++    }
++
++    /**
++     * Decodes all records of this fetch on the calling decoder thread, unless another thread has already started
++     * on it. An error is not raised here. It is kept, and the application thread raises it when it reaches that
++     * record, as if it had decoded the records itself. The decode stops early when this fetch is drained.
++     *
++     * @param bufferSupplier the decompression buffers to use; several decoder threads may use it at once
++     */
++    <K, V> void predecode(FetchConfig fetchConfig, Deserializers<K, V> deserializers, BufferSupplier bufferSupplier) {
++        if (!owner.compareAndSet(IDLE, DECODING))
++            return;
++        List<ConsumerRecord<K, V>> decoded = new ArrayList<>();
++        try {
++            decode(fetchConfig, deserializers, bufferSupplier, Integer.MAX_VALUE, true, decoded);
++        } finally {
++            if (!decoded.isEmpty()) {
++                @SuppressWarnings({"unchecked", "rawtypes"})
++                List<ConsumerRecord<?, ?>> list = (List) decoded;
++                predecoded = list;
++            }
++            // hands the decode state to the application thread
++            owner.set(DONE);
++        }
++    }
++
++    // Called by the application thread when it owns the decode state.
++    private void syncAppView() {
++        appNextFetchOffset = nextFetchOffset;
++        appLastEpoch = lastEpoch;
++        appExhausted = exhausted;
++        if (exhausted)
++            responseReusable = !responseMayBeReferenced;
++    }
++
++    /**
++     * Releases the part of this fetch in the lease of the response. The buffer of the response may then go back to
++     * the pool, but only if all records of this fetch were read and none of them points into the buffer. A fetch
++     * that is dropped before its end, for example after a seek or when its partition is revoked, keeps the buffer
++     * out of the pool, because it is hard to prove that no record handed out points into it.
++     */
++    private void releaseResponse() {
++        ReceiveBufferPool.Lease lease;
++        // Under a lock, so that the part is released only once, whatever thread drains this fetch.
++        synchronized (this) {
++            lease = receiveLease;
++            receiveLease = null;
++        }
++        if (lease != null) {
++            if (!responseReusable)
++                lease.taint();
++            lease.release();
++            // The buffer may now hold another response. A read of these fields by mistake fails here instead of
++            // reading the bytes of that response. A drained fetch returns no records, so nothing reads them.
++            currentBatch = null;
++            lastRecord = null;
++        }
++    }
++
+     private void maybeEnsureValid(FetchConfig fetchConfig, RecordBatch batch) {
+         if (fetchConfig.checkCrcs && batch.magic() >= RecordBatch.MAGIC_VALUE_V2) {
+             try {
+@@ -179,12 +373,22 @@ public class CompletedFetch {
+ 
+     private void maybeCloseRecordStream() {
+         if (records != null) {
++            if (records instanceof DefaultRecordBatch.ReusingRecordIterator) {
++                // The records handed out keep only copies of their key and value, but their headers point into
++                // the decompression array, so it is used again only if no record had headers.
++                DefaultRecordBatch.ReusingRecordIterator iterator = (DefaultRecordBatch.ReusingRecordIterator) records;
++                if (iterator.decompressionArray() != null)
++                    decompressionArray = iterator.readHeaders() ? null : iterator.decompressionArray();
++                // Without compression, the headers point into the response itself.
++                else if (iterator.readHeaders())
++                    responseMayBeReferenced = true;
++            }
+             records.close();
+             records = null;
+         }
+     }
+ 
+-    private Record nextFetchedRecord(FetchConfig fetchConfig) {
++    private Record nextFetchedRecord(FetchConfig fetchConfig, BufferSupplier bufferSupplier) {
+         while (true) {
+             if (records == null || !records.hasNext()) {
+                 maybeCloseRecordStream();
+@@ -223,7 +427,16 @@ public class CompletedFetch {
+                     }
+                 }
+ 
+-                records = currentBatch.streamingIterator(decompressionBufferSupplier);
++                // For magic v2 data batches, read the records without creating any object for each record
++                if (reuseRecords && currentBatch instanceof DefaultRecordBatch && !currentBatch.isControlBatch()) {
++                    records = ((DefaultRecordBatch) currentBatch).reusingIterator(bufferSupplier, decompressionArray);
++                    // the iterator owns the array until it is closed
++                    decompressionArray = null;
++                } else {
++                    // The records of this iterator, and their headers, may point into the response.
++                    responseMayBeReferenced = true;
++                    records = currentBatch.streamingIterator(bufferSupplier);
++                }
+             } else {
+                 Record record = records.next();
+                 // skip any records out of range
+@@ -257,55 +470,141 @@ public class CompletedFetch {
+     <K, V> List<ConsumerRecord<K, V>> fetchRecords(FetchConfig fetchConfig,
+                                                    Deserializers<K, V> deserializers,
+                                                    int maxRecords) {
+-        // Error when fetching the next record before deserialization.
+-        if (corruptLastRecord)
+-            throw new KafkaException("Received exception when fetching the next record from " + partition
+-                    + ". If needed, please seek past the record to "
+-                    + "continue consumption.", cachedRecordException);
++        takeOwnership();
++        if (predecoded != null && !isConsumed) {
++            if (maxRecords <= 0)
++                return Collections.emptyList();
++            int end = (int) Math.min((long) predecodedPos + maxRecords, predecoded.size());
++            // A view, not a copy: copying the references would cost about as much as decoding did.
++            @SuppressWarnings({"unchecked", "rawtypes"})
++            List<ConsumerRecord<K, V>> all = (List) predecoded;
++            List<ConsumerRecord<K, V>> records = predecodedPos == 0 && end == all.size() ? all : all.subList(predecodedPos, end);
++            predecodedPos = end;
++            if (end < all.size()) {
++                ConsumerRecord<K, V> last = records.get(records.size() - 1);
++                appNextFetchOffset = last.offset() + 1;
++                appLastEpoch = last.leaderEpoch();
++            } else {
++                predecoded = null;
++                predecodedBytes = null;
++                syncAppView();
++            }
++            return records;
++        }
++        try {
++            return decode(fetchConfig, deserializers, decompressionBufferSupplier, maxRecords, false, new ArrayList<>());
++        } finally {
++            // A drained fetch keeps the position the application thread had, not where a decoder stopped.
++            if (!isConsumed)
++                syncAppView();
++        }
++    }
++
++    /**
++     * Decodes up to {@code maxRecords} records into {@code records}.
++     *
++     * @param bufferSupplier the decompression buffers to use
++     * @param quiet true on a decoder thread: the decode stops when this fetch is drained, and an error is kept
++     *              for the application thread instead of raised
++     */
++    private <K, V> List<ConsumerRecord<K, V>> decode(FetchConfig fetchConfig,
++                                                     Deserializers<K, V> deserializers,
++                                                     BufferSupplier bufferSupplier,
++                                                     int maxRecords,
++                                                     boolean quiet,
++                                                     List<ConsumerRecord<K, V>> records) {
++        throwKeptError();
+ 
+         if (isConsumed)
+             return Collections.emptyList();
+ 
+-        List<ConsumerRecord<K, V>> records = new ArrayList<>();
++        // The reused Record gives out buffers that are valid only until the next record. Only deserializers that
++        // do not keep these buffers can use it.
++        reuseRecords = deserializers.simple();
+ 
+         try {
+-            for (int i = 0; i < maxRecords; i++) {
++            for (int i = 0; i < maxRecords && !(quiet && isConsumed); i++) {
+                 // Only move to next record if there was no exception in the last fetch. Otherwise, we should
+                 // use the last record to do deserialization again.
+                 if (cachedRecordException == null) {
+                     corruptLastRecord = true;
+-                    lastRecord = nextFetchedRecord(fetchConfig);
++                    lastRecord = nextFetchedRecord(fetchConfig, bufferSupplier);
+                     corruptLastRecord = false;
+                 }
+ 
+                 if (lastRecord == null)
+                     break;
+ 
+-                Optional<Integer> leaderEpoch = maybeLeaderEpoch(currentBatch.partitionLeaderEpoch());
++                // lastEpoch is the leader epoch of the current batch, so all its records can share it
+                 TimestampType timestampType = currentBatch.timestampType();
+-                ConsumerRecord<K, V> record = parseRecord(deserializers, partition, leaderEpoch, timestampType, lastRecord);
++                ConsumerRecord<K, V> record = parseRecord(deserializers, partition, lastEpoch, timestampType, lastRecord);
+                 records.add(record);
+                 recordsRead++;
+                 bytesRead += lastRecord.sizeInBytes();
+                 nextFetchOffset = lastRecord.offset() + 1;
++                keepDecodedBytes(quiet, records.size() - 1);
+                 // In some cases, the deserialization may have thrown an exception and the retry may succeed,
+                 // we allow user to move forward in this case.
+                 cachedRecordException = null;
+             }
+         } catch (SerializationException se) {
+             cachedRecordException = se;
+-            if (records.isEmpty())
++            if (raise(records, quiet))
+                 throw se;
+         } catch (KafkaException e) {
+             cachedRecordException = e;
+-            if (records.isEmpty())
++            if (raise(records, quiet))
+                 throw new KafkaException("Received exception when fetching the next record from " + partition
+                         + ". If needed, please seek past the record to "
+                         + "continue consumption.", e);
++        } catch (RuntimeException | Error e) {
++            if (!quiet)
++                throw e;
++            deferredException = e;
++        } finally {
++            // An error may hold parts of the record, so the response is not reused after one.
++            if (cachedRecordException != null || corruptLastRecord)
++                responseMayBeReferenced = true;
+         }
+         return records;
+     }
+ 
++    /**
++     * Throws the error that stopped the previous decode at the current record, if there is one.
++     */
++    private void throwKeptError() {
++        // An error found by a decoder thread that is not a KafkaException, thrown as it was found.
++        if (deferredException != null) {
++            Throwable e = deferredException;
++            deferredException = null;
++            if (e instanceof Error)
++                throw (Error) e;
++            throw (RuntimeException) e;
++        }
++
++        // Error when fetching the next record before deserialization.
++        if (corruptLastRecord)
++            throw new KafkaException("Received exception when fetching the next record from " + partition
++                    + ". If needed, please seek past the record to "
++                    + "continue consumption.", cachedRecordException);
++    }
++
++    // An error is raised only on the application thread, and only if no record can be returned before it.
++    private static boolean raise(List<?> records, boolean quiet) {
++        return records.isEmpty() && !quiet;
++    }
++
++    // On a decoder thread, keeps the bytes read so far for the record at the given index of the decoded records.
++    private void keepDecodedBytes(boolean quiet, int index) {
++        if (!quiet)
++            return;
++        if (predecodedBytes == null)
++            predecodedBytes = new int[64];
++        else if (index == predecodedBytes.length)
++            predecodedBytes = Arrays.copyOf(predecodedBytes, index * 2);
++        predecodedBytes[index] = bytesRead;
++    }
++
+     /**
+      * Parse the record entry, deserializing the key / value fields if necessary
+      */
+@@ -344,11 +643,22 @@ public class CompletedFetch {
+                                                                                     Record record,
+                                                                                     RuntimeException e,
+                                                                                     Headers headers) {
+-        return new RecordDeserializationException(origin, partition, record.offset(), record.timestamp(), timestampType, record.key(), record.value(), headers,
++        // copies, because the buffers of a reused Record change with the next record
++        return new RecordDeserializationException(origin, partition, record.offset(), record.timestamp(), timestampType,
++                copyOf(record.key()), copyOf(record.value()), headers,
+                 "Error deserializing " + origin.name() + " for partition " + partition + " at offset " + record.offset()
+                         + ". If needed, please seek past the record to continue consumption.", e);
+     }
+ 
++    private static ByteBuffer copyOf(ByteBuffer buffer) {
++        if (buffer == null)
++            return null;
++        ByteBuffer copy = ByteBuffer.allocate(buffer.remaining());
++        copy.put(buffer.duplicate());
++        copy.flip();
++        return copy;
++    }
++
+     private Optional<Integer> maybeLeaderEpoch(int leaderEpoch) {
+         return leaderEpoch == RecordBatch.NO_PARTITION_LEADER_EPOCH ? Optional.empty() : Optional.of(leaderEpoch);
+     }
+diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerSubscriptionState.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerSubscriptionState.java
+index 20b3e550aed..cc7c94fba7a 100644
+--- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerSubscriptionState.java
++++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerSubscriptionState.java
+@@ -937,6 +937,11 @@ public class ConsumerSubscriptionState implements AbstractSubscriptionState {
+         return assignedOrNull != null && assignedOrNull.isPaused();
+     }
+ 
++    /** The position of a partition that can be fetched now, or null. Reads both under one lock. */
++    synchronized FetchPosition fetchablePositionOrNull(TopicPartition tp) {
++        return isFetchable(tp) ? positionOrNull(tp) : null;
++    }
++
+     synchronized boolean isFetchable(TopicPartition tp) {
+         TopicPartitionState tps = assignedStateOrNull(tp);
+         return tps != null && isFetchableAndSubscribed(tp, tps);
+diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Deserializers.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Deserializers.java
+index 0926c720c0c..3c3b9b23802 100644
+--- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Deserializers.java
++++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Deserializers.java
+@@ -21,11 +21,22 @@ import org.apache.kafka.common.KafkaException;
+ import org.apache.kafka.common.errors.InterruptException;
+ import org.apache.kafka.common.internals.Plugin;
+ import org.apache.kafka.common.metrics.Metrics;
++import org.apache.kafka.common.serialization.ByteArrayDeserializer;
++import org.apache.kafka.common.serialization.BytesDeserializer;
+ import org.apache.kafka.common.serialization.Deserializer;
++import org.apache.kafka.common.serialization.DoubleDeserializer;
++import org.apache.kafka.common.serialization.FloatDeserializer;
++import org.apache.kafka.common.serialization.IntegerDeserializer;
++import org.apache.kafka.common.serialization.LongDeserializer;
++import org.apache.kafka.common.serialization.ShortDeserializer;
++import org.apache.kafka.common.serialization.StringDeserializer;
++import org.apache.kafka.common.serialization.UUIDDeserializer;
++import org.apache.kafka.common.serialization.VoidDeserializer;
+ import org.apache.kafka.common.utils.Utils;
+ 
+ import java.util.Collections;
+ import java.util.Objects;
++import java.util.Set;
+ import java.util.concurrent.atomic.AtomicReference;
+ 
+ public class Deserializers<K, V> implements AutoCloseable {
+@@ -33,6 +44,21 @@ public class Deserializers<K, V> implements AutoCloseable {
+     private final Plugin<Deserializer<K>> keyDeserializerPlugin;
+     private final Plugin<Deserializer<V>> valueDeserializerPlugin;
+ 
++    // Deserializers of this project that do not keep the buffer they are given, do not read the headers and keep
++    // no state between calls, so several threads may use them at once. A subclass is not in this list, because it
++    // may change that.
++    private static final Set<Class<?>> SIMPLE = Set.of(
++            ByteArrayDeserializer.class,
++            BytesDeserializer.class,
++            StringDeserializer.class,
++            LongDeserializer.class,
++            IntegerDeserializer.class,
++            ShortDeserializer.class,
++            DoubleDeserializer.class,
++            FloatDeserializer.class,
++            UUIDDeserializer.class,
++            VoidDeserializer.class);
++
+     public Deserializers(Deserializer<K> keyDeserializer, Deserializer<V> valueDeserializer, Metrics metrics) {
+         this.keyDeserializerPlugin = Plugin.wrapInstance(
+                 Objects.requireNonNull(keyDeserializer, "Key deserializer provided to Deserializers should not be null"),
+@@ -65,6 +91,14 @@ public class Deserializers<K, V> implements AutoCloseable {
+         this.valueDeserializerPlugin = Plugin.wrapInstance(valueDeserializer, metrics, ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG);
+     }
+ 
++    /**
++     * @return true if neither deserializer keeps the buffer it is given, reads the headers or keeps state between
++     *         calls, so records can be decoded for them into buffers that are reused, and on several threads
++     */
++    public boolean simple() {
++        return SIMPLE.contains(keyDeserializer().getClass()) && SIMPLE.contains(valueDeserializer().getClass());
++    }
++
+     public Deserializer<K> keyDeserializer() {
+         return keyDeserializerPlugin.get();
+     }
+diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchBuffer.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchBuffer.java
+index 8f5184f8356..7741c31ac1a 100644
+--- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchBuffer.java
++++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchBuffer.java
+@@ -26,15 +26,19 @@ import org.slf4j.Logger;
+ 
+ import java.util.Collection;
+ import java.util.Collections;
++import java.util.HashMap;
+ import java.util.HashSet;
+ import java.util.List;
++import java.util.Map;
+ import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
+ import java.util.concurrent.ConcurrentLinkedQueue;
+ import java.util.concurrent.TimeUnit;
+ import java.util.concurrent.atomic.AtomicBoolean;
+ import java.util.concurrent.locks.Condition;
+ import java.util.concurrent.locks.Lock;
+ import java.util.concurrent.locks.ReentrantLock;
++import java.util.function.Consumer;
+ import java.util.function.Predicate;
+ 
+ /**
+@@ -57,8 +61,82 @@ public class FetchBuffer implements AutoCloseable {
+ 
+     private final AtomicBoolean wokenup = new AtomicBoolean(false);
+ 
++    // Starts a fetch connection again that waits until less data is buffered. "freed" is set whenever buffered
++    // data stops counting, and the application thread reads it once per poll, outside every lock.
++    private final FetchLaneGate laneGate = new FetchLaneGate();
++    private volatile boolean freed;
++    private final Runnable onDrained = () -> freed = true;
++
+     private CompletedFetch nextInLineFetch;
+ 
++    // Partitions whose buffered data was found stale by the application thread. No prefetch is sent for them
++    // until a fetch has been sent from the consumed position again.
++    private final Set<TopicPartition> prefetchInvalidated = ConcurrentHashMap.newKeySet();
++
++    FetchLaneGate laneGate() {
++        return laneGate;
++    }
++
++    /** Called on the application thread at the end of collecting records for a poll. */
++    void signalRoom() {
++        if (freed) {
++            // cleared before looking: data that is freed while we look is seen by the next poll
++            freed = false;
++            laneGate.roomMayHaveAppeared();
++        }
++    }
++
++    /** A summary of the buffered data of one partition. It decides whether and where a prefetch is sent. */
++    static final class BufferedState {
++        long prefetchOffset;
++        long bytes;
++        boolean eligible = true;
++    }
++
++    /**
++     * Returns a summary of the data that is buffered and not yet consumed, for each partition that has such data.
++     */
++    Map<TopicPartition, BufferedState> bufferedStates() {
++        try {
++            lock.lock();
++            final Map<TopicPartition, BufferedState> states = new HashMap<>();
++            final CompletedFetch next = nextInLineFetch;
++            if (next != null && !next.isConsumed())
++                addBufferedState(states, next);
++            // For a moment the collector has a fetch both as the next in line and at the head of the queue.
++            // It must be counted once.
++            completedFetches.forEach(cf -> {
++                if (cf != next)
++                    addBufferedState(states, cf);
++            });
++            return states;
++        } finally {
++            lock.unlock();
++        }
++    }
++
++    private void addBufferedState(Map<TopicPartition, BufferedState> states, CompletedFetch cf) {
++        BufferedState state = states.computeIfAbsent(cf.partition, tp -> new BufferedState());
++        state.prefetchOffset = Math.max(state.prefetchOffset, cf.prefetchOffset);
++        state.bytes += cf.sizeInBytes;
++        if (!cf.prefetchEligible || prefetchInvalidated.contains(cf.partition))
++            state.eligible = false;
++    }
++
++    /**
++     * Stops prefetches for the partition, because its buffered data does not continue from the consumed position.
++     */
++    void invalidatePrefetch(TopicPartition partition) {
++        prefetchInvalidated.add(partition);
++    }
++
++    /**
++     * Allows prefetches for the partition again. It is called when a fetch is sent from the consumed position.
++     */
++    void clearPrefetchInvalidated(TopicPartition partition) {
++        prefetchInvalidated.remove(partition);
++    }
++
+     public FetchBuffer(final LogContext logContext) {
+         this.log = logContext.logger(FetchBuffer.class);
+         this.completedFetches = new ConcurrentLinkedQueue<>();
+@@ -95,8 +173,23 @@ public class FetchBuffer implements AutoCloseable {
+         }
+     }
+ 
++    // Told about each fetch that add() buffers, after it is buffered. Null if nobody listens.
++    private volatile Consumer<CompletedFetch> addListener;
++
+     void add(CompletedFetch completedFetch) {
+         addAll(List.of(completedFetch));
++        Consumer<CompletedFetch> listener = addListener;
++        if (listener != null)
++            listener.accept(completedFetch);
++    }
++
++    /**
++     * Sets the listener that is told about each newly received fetch that {@link #add(CompletedFetch)} buffers. It
++     * is called on the thread that adds the fetch, without a lock. Fetches that {@link #addAll(Collection)} puts
++     * back, such as those of paused partitions, are not new and the listener is not told about them.
++     */
++    void setAddListener(Consumer<CompletedFetch> listener) {
++        this.addListener = listener;
+     }
+ 
+     void addAll(Collection<CompletedFetch> completedFetches) {
+@@ -105,6 +198,8 @@ public class FetchBuffer implements AutoCloseable {
+ 
+         try {
+             lock.lock();
++            for (CompletedFetch completedFetch : completedFetches)
++                completedFetch.onDrained(onDrained);
+             this.completedFetches.addAll(completedFetches);
+             wokenup.set(true);
+             blockingCondition.signalAll();
+@@ -143,7 +238,10 @@ public class FetchBuffer implements AutoCloseable {
+     CompletedFetch poll() {
+         try {
+             lock.lock();
+-            return completedFetches.poll();
++            CompletedFetch fetch = completedFetches.poll();
++            if (fetch != null && fetch != nextInLineFetch)
++                freed = true;   // dropped without becoming the next in line, so its data no longer counts
++            return fetch;
+         } finally {
+             lock.unlock();
+         }
+@@ -217,6 +315,8 @@ public class FetchBuffer implements AutoCloseable {
+ 
+             if (maybeDrain(partitions, nextInLineFetch))
+                 nextInLineFetch = null;
++
++            prefetchInvalidated.retainAll(partitions);
+         } finally {
+             lock.unlock();
+         }
+diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchCollector.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchCollector.java
+index 20f54597512..6a7a00d6900 100644
+--- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchCollector.java
++++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchCollector.java
+@@ -105,7 +105,11 @@ public class FetchCollector<K, V> {
+ 
+                     if (!completedFetch.isInitialized()) {
+                         try {
+-                            fetchBuffer.setNextInLineFetch(initialize(completedFetch));
++                            CompletedFetch initialized = initialize(completedFetch);
++                            // A response that is thrown away leaves a gap, so data fetched after it is stale too
++                            if (initialized == null)
++                                fetchBuffer.invalidatePrefetch(completedFetch.partition);
++                            fetchBuffer.setNextInLineFetch(initialized);
+                         } catch (Exception e) {
+                             // Remove a completedFetch upon a parse with exception if (1) it contains no completedFetch, and
+                             // (2) there are no fetched completedFetch with actual content preceding this exception.
+@@ -129,7 +133,7 @@ public class FetchCollector<K, V> {
+                     pausedCompletedFetches.add(nextInLineFetch);
+                     fetchBuffer.setNextInLineFetch(null);
+                 } else {
+-                    final Fetch<K, V> nextFetch = fetchRecords(nextInLineFetch, recordsRemaining);
++                    final Fetch<K, V> nextFetch = fetchRecords(fetchBuffer, nextInLineFetch, recordsRemaining);
+                     recordsRemaining -= nextFetch.numRecords();
+                     fetch.add(nextFetch);
+                 }
+@@ -141,12 +145,13 @@ public class FetchCollector<K, V> {
+             // add any polled completed fetches for paused partitions back to the completed fetches queue to be
+             // re-evaluated in the next poll
+             fetchBuffer.addAll(pausedCompletedFetches);
++            fetchBuffer.signalRoom();
+         }
+ 
+         return fetch;
+     }
+ 
+-    private Fetch<K, V> fetchRecords(final CompletedFetch nextInLineFetch, int maxRecords) {
++    private Fetch<K, V> fetchRecords(final FetchBuffer fetchBuffer, final CompletedFetch nextInLineFetch, int maxRecords) {
+         final TopicPartition tp = nextInLineFetch.partition;
+ 
+         if (!subscriptions.isAssigned(tp)) {
+@@ -210,6 +215,8 @@ public class FetchCollector<K, V> {
+             }
+         }
+ 
++        // These records are thrown away, so data that was fetched after them is not next in line either
++        fetchBuffer.invalidatePrefetch(tp);
+         log.trace("Draining fetched records for partition {}", tp);
+         nextInLineFetch.drain();
+ 
+diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchLaneGate.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchLaneGate.java
+new file mode 100644
+index 00000000000..55a2ff1796a
+--- /dev/null
++++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchLaneGate.java
+@@ -0,0 +1,97 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements. See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License. You may obtain a copy of the License at
++ *
++ *    http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.kafka.clients.consumer.internals;
++
++import java.util.concurrent.ConcurrentHashMap;
++
++/**
++ * Lets a fetch connection that stopped because too much of its data is buffered start again as soon as the
++ * application thread has made room, without a third thread in between.
++ *
++ * <p>This class is the mechanism only. It does not know what "room" means: the connection passes that rule in
++ * as {@link Waiter#hasRoom()}, together with the task that starts the connection.
++ *
++ * <p>Two threads change it, and neither waits for the other:
++ * <ul>
++ *   <li>The thread of a connection calls {@link #waitForRoom} when its rule says "no room".</li>
++ *   <li>The application thread calls {@link #roomMayHaveAppeared} after buffered data has left the buffer.</li>
++ * </ul>
++ *
++ * <p>No connection is forgotten, because each thread writes its own state first and reads the other's state
++ * second: the thread registers and then asks the rule again; the application thread removes the data
++ * and then reads the registrations. Whatever the interleaving, at least one of them sees the other.
++ *
++ * <p>Whoever takes a waiter out, in {@link #waitForRoom} or {@link #roomMayHaveAppeared}, asks the connection
++ * to look again, so that happens once per wait. It is a hint, not a decision: the connection decides on its
++ * own thread whether it sends, so a hint that turns out to be unnecessary does no harm.
++ */
++final class FetchLaneGate {
++
++    /** A connection that waits: its rule for "the wait is over", and how to reach its own thread. */
++    interface Waiter {
++        /**
++         * Whether the connection should look again: there is room now, or it has nothing to wait for any
++         * more. Safe to call from any thread; changes nothing; does not throw.
++         */
++        boolean hasRoom();
++
++        /** Asks the connection to decide again, on its own thread. Does not block and does not throw. */
++        void lookAgain();
++    }
++
++    private final ConcurrentHashMap<Integer, Waiter> waiting = new ConcurrentHashMap<>();
++
++    /**
++     * Called on the thread of connection {@code id} when its rule said "no room". The connection
++     * now waits, unless room appeared in the meantime: then it is asked to look again here.
++     */
++    void waitForRoom(int id, Waiter waiter) {
++        waiting.put(id, waiter);
++        // Look again after registering. Without this, room that appeared between the caller's first look
++        // and the line above would reach nobody.
++        if (waiter.hasRoom() && waiting.remove(id, waiter))
++            waiter.lookAgain();
++    }
++
++    /** Called on the thread of connection {@code id} when it decides again: an older wait is over. */
++    void forget(int id) {
++        waiting.remove(id);
++    }
++
++    /** For diagnostics and tests. */
++    boolean isWaiting(int id) {
++        return waiting.containsKey(id);
++    }
++
++    /**
++     * Called on the application thread after buffered data has left the buffer. Returns how many connections
++     * were asked to look again (for tests).
++     */
++    int roomMayHaveAppeared() {
++        if (waiting.isEmpty())
++            return 0;
++        int asked = 0;
++        for (Integer id : waiting.keySet()) {
++            Waiter waiter = waiting.get(id);
++            if (waiter != null && waiter.hasRoom() && waiting.remove(id, waiter)) {
++                waiter.lookAgain();
++                asked++;
++            }
++        }
++        return asked;
++    }
++}
+diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchLaneTransport.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchLaneTransport.java
+new file mode 100644
+index 00000000000..5f211cd93e0
+--- /dev/null
++++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchLaneTransport.java
+@@ -0,0 +1,137 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements. See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License. You may obtain a copy of the License at
++ *
++ *    http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.kafka.clients.consumer.internals;
++
++import org.apache.kafka.clients.ClientResponse;
++import org.apache.kafka.clients.consumer.internals.NetworkClientDelegate.UnsentRequest;
++import org.apache.kafka.common.Node;
++import org.apache.kafka.common.requests.AbstractRequest;
++import org.apache.kafka.common.utils.Time;
++import org.apache.kafka.common.utils.internals.KafkaThread;
++import org.apache.kafka.common.utils.internals.LogContext;
++
++import org.slf4j.Logger;
++
++import java.util.Optional;
++import java.util.Queue;
++import java.util.concurrent.ConcurrentLinkedQueue;
++import java.util.function.BiConsumer;
++import java.util.function.Supplier;
++
++/**
++ * The thread of one extra fetch connection. It owns a network client, sends the fetch requests of the
++ * connection, reads the responses from the socket and handles them, so it also owns the fetch session.
++ */
++final class FetchLaneTransport implements AutoCloseable {
++
++    /** Set while a response of a connection thread is handled on that thread. */
++    static final ThreadLocal<FetchLaneTransport> HANDLING_RESPONSE_OF = new ThreadLocal<>();
++
++    private final Logger log;
++    private final Time time;
++    private final Supplier<NetworkClientDelegate> clientSupplier;
++    private final Queue<Runnable> tasks = new ConcurrentLinkedQueue<>();
++    private final Thread thread;
++    private volatile NetworkClientDelegate client;
++    private volatile boolean running = true;
++    private volatile Throwable failure;
++
++    /**
++     * @param clientSupplier creates the network client of this thread. It is called on this thread
++     */
++    FetchLaneTransport(LogContext logContext, Time time, int lane, Supplier<NetworkClientDelegate> clientSupplier) {
++        this.log = logContext.logger(getClass());
++        this.time = time;
++        this.clientSupplier = clientSupplier;
++        this.thread = KafkaThread.daemon("consumer-fetch-connection-" + lane, this::run);
++        this.thread.start();
++    }
++
++    /** Why this thread stopped, or null. */
++    Throwable failure() {
++        return failure;
++    }
++
++    /** Called on this thread only. The handler runs on this thread too. */
++    void sendLocal(AbstractRequest.Builder<?> builder, Node node, BiConsumer<ClientResponse, Throwable> handler) {
++        UnsentRequest request = new UnsentRequest(builder, Optional.of(node));
++        request.whenComplete((response, error) -> {
++            HANDLING_RESPONSE_OF.set(this);
++            try {
++                handler.accept(response, error);
++            } finally {
++                HANDLING_RESPONSE_OF.remove();
++            }
++        });
++        client.add(request);
++    }
++
++    /** Runs the task on this thread. If the thread has stopped, the task is dropped. */
++    void execute(Runnable task) {
++        tasks.add(task);
++        NetworkClientDelegate c = client;
++        if (c != null && Thread.currentThread() != thread)
++            c.wakeup();
++    }
++
++    private void run() {
++        try {
++            client = clientSupplier.get();
++            while (running) {
++                // One task at a time, and what is waiting to be sent goes out first. The broker then works on the
++                // next fetch while this thread decodes the previous one.
++                Runnable task = tasks.poll();
++                client.poll(task == null && tasks.isEmpty() ? 1000 : 0, time.milliseconds());
++                if (task != null)
++                    runTask(task);
++            }
++        } catch (Throwable t) {
++            failure = t;
++            log.error("The thread of a fetch connection failed", t);
++        } finally {
++            running = false;
++            try {
++                if (client != null)
++                    client.close();
++            } catch (Exception e) {
++                log.debug("Failed to close the network client of a fetch connection", e);
++            }
++        }
++    }
++
++    /** A task that throws must not end this thread, or its connection would stop without a sign. */
++    private void runTask(Runnable task) {
++        try {
++            task.run();
++        } catch (Throwable t) {
++            log.error("A task of a fetch connection failed", t);
++        }
++    }
++
++    @Override
++    public void close() {
++        running = false;
++        NetworkClientDelegate c = client;
++        if (c != null)
++            c.wakeup();
++        try {
++            thread.join(5000);
++        } catch (InterruptedException e) {
++            Thread.currentThread().interrupt();
++        }
++    }
++}
+diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchPredecoder.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchPredecoder.java
+new file mode 100644
+index 00000000000..604940524e4
+--- /dev/null
++++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchPredecoder.java
+@@ -0,0 +1,127 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements. See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License. You may obtain a copy of the License at
++ *
++ *    http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.kafka.clients.consumer.internals;
++
++import org.apache.kafka.common.utils.internals.BufferSupplier;
++
++import java.nio.ByteBuffer;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.ConcurrentLinkedDeque;
++import java.util.concurrent.LinkedBlockingQueue;
++import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.ThreadPoolExecutor;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicInteger;
++
++/**
++ * Decodes fetch responses before the application asks for them. A {@link CompletedFetch} is handed to a decoder
++ * thread as soon as it is buffered. That thread verifies, decompresses and deserializes its records, and the
++ * application thread then only takes the decoded records. If the application thread reaches a
++ * {@link CompletedFetch} that no decoder has started, it decodes it itself, so it never waits for the queue.
++ *
++ * <p>The deserializers are called from several threads at once, so this is only used with the deserializers of
++ * this project that keep no state between calls, see {@link Deserializers#simple()}.
++ */
++final class FetchPredecoder<K, V> implements AutoCloseable {
++
++    // Measurement switch: the thread of a connection decodes what it received. False: the decoder threads do.
++    private static final boolean DECODE_ON_CONNECTION = !"false".equals(System.getProperty("c3x.decodeOnConnection"));
++
++    private final FetchConfig fetchConfig;
++    private final Deserializers<K, V> deserializers;
++    // The decompression buffers of all decoder threads. BufferSupplier.create() is not thread-safe.
++    private final BufferSupplier bufferSupplier = new SharedBufferSupplier();
++    private final ThreadPoolExecutor executor;
++
++    FetchPredecoder(FetchConfig fetchConfig, Deserializers<K, V> deserializers, int threads) {
++        this.fetchConfig = fetchConfig;
++        this.deserializers = deserializers;
++        AtomicInteger id = new AtomicInteger();
++        this.executor = new ThreadPoolExecutor(threads, threads, 1, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), r -> {
++            Thread t = new Thread(r, "consumer-fetch-decoder-" + id.getAndIncrement());
++            t.setDaemon(true);
++            return t;
++        });
++        this.executor.allowCoreThreadTimeOut(true);
++    }
++
++    /**
++     * @return a decoder with {@code min(4, processors / 2)} threads, at least one, or null if the deserializers
++     *         may keep state, in which case the application thread decodes the records
++     */
++    static <K, V> FetchPredecoder<K, V> maybeCreate(FetchConfig fetchConfig, Deserializers<K, V> deserializers) {
++        if (!deserializers.simple())
++            return null;
++        // Measurement switch: the number of decoder threads. With 0 the application thread decodes the records.
++        int threads = Integer.getInteger("c3x.decoderThreads",
++                Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2)));
++        if (threads <= 0)
++            return null;
++        return new FetchPredecoder<>(fetchConfig, deserializers, threads);
++    }
++
++    /**
++     * Queues the fetch for decoding. Called on the network thread. After {@link #close()} the fetch is not queued,
++     * and the application thread decodes it itself.
++     */
++    void submit(CompletedFetch completedFetch) {
++        FetchLaneTransport connection = DECODE_ON_CONNECTION ? FetchLaneTransport.HANDLING_RESPONSE_OF.get() : null;
++        if (connection != null) {
++            connection.execute(() -> completedFetch.predecode(fetchConfig, deserializers, bufferSupplier));
++            return;
++        }
++        try {
++            executor.execute(() -> completedFetch.predecode(fetchConfig, deserializers, bufferSupplier));
++        } catch (RejectedExecutionException e) {
++            // closed: the application thread decodes this fetch
++        }
++    }
++
++    @Override
++    public void close() {
++        executor.shutdownNow();
++        try {
++            executor.awaitTermination(1, TimeUnit.SECONDS);
++        } catch (InterruptedException e) {
++            Thread.currentThread().interrupt();
++        }
++        bufferSupplier.close();
++    }
++
++    /** A decompression buffer cache that several threads can use at once. */
++    private static final class SharedBufferSupplier extends BufferSupplier {
++        private final ConcurrentHashMap<Integer, ConcurrentLinkedDeque<ByteBuffer>> cache = new ConcurrentHashMap<>();
++
++        @Override
++        public ByteBuffer get(int capacity) {
++            ConcurrentLinkedDeque<ByteBuffer> buffers = cache.get(capacity);
++            ByteBuffer buffer = buffers == null ? null : buffers.pollFirst();
++            return buffer != null ? buffer : ByteBuffer.allocate(capacity);
++        }
++
++        @Override
++        public void release(ByteBuffer buffer) {
++            buffer.clear();
++            cache.computeIfAbsent(buffer.capacity(), k -> new ConcurrentLinkedDeque<>()).addFirst(buffer);
++        }
++
++        @Override
++        public void close() {
++            cache.clear();
++        }
++    }
++}
+diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchRequestManager.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchRequestManager.java
+index 3018a7c7ed2..24c3b0e950b 100644
+--- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchRequestManager.java
++++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchRequestManager.java
+@@ -23,6 +23,7 @@ import org.apache.kafka.clients.consumer.Consumer;
+ import org.apache.kafka.clients.consumer.internals.NetworkClientDelegate.PollResult;
+ import org.apache.kafka.clients.consumer.internals.NetworkClientDelegate.UnsentRequest;
+ import org.apache.kafka.clients.consumer.internals.events.CreateFetchRequestsEvent;
++import org.apache.kafka.common.KafkaException;
+ import org.apache.kafka.common.Node;
+ import org.apache.kafka.common.requests.FetchRequest;
+ import org.apache.kafka.common.utils.Time;
+@@ -32,6 +33,7 @@ import java.util.List;
+ import java.util.Map;
+ import java.util.Optional;
+ import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.Executor;
+ import java.util.function.BiConsumer;
+ import java.util.function.Predicate;
+ import java.util.stream.Collectors;
+@@ -62,6 +64,38 @@ public class FetchRequestManager extends AbstractFetch implements RequestManager
+         this.retryBackoffMs = retryBackoffMs;
+     }
+ 
++    @Override
++    protected ReceiveBufferPool receiveBufferPool() {
++        return networkClientDelegate.receiveBufferPool();
++    }
++
++    @Override
++    protected boolean hasLaneThreads() {
++        return networkClientDelegate.hasLaneThreads();
++    }
++
++    @Override
++    protected void checkLane(Node laneNode) {
++        Throwable failure = networkClientDelegate.laneTransport(laneOf(laneNode.id())).failure();
++        if (failure != null)
++            throw new KafkaException("The thread of fetch connection " + laneNode + " stopped", failure);
++    }
++
++    @Override
++    protected Executor laneExecutor(Node laneNode) {
++        return networkClientDelegate.laneTransport(laneOf(laneNode.id()))::execute;
++    }
++
++    @Override
++    protected void sendOnLane(Node laneNode, FetchRequest.Builder request, BiConsumer<ClientResponse, Throwable> handler) {
++        networkClientDelegate.laneTransport(laneOf(laneNode.id())).sendLocal(request, laneNode, handler);
++    }
++
++    @Override
++    protected void runOnNetworkThread(Runnable task) {
++        networkClientDelegate.runOnOwnerThread(task);
++    }
++
+     @Override
+     protected boolean isUnavailable(Node node) {
+         return networkClientDelegate.isUnavailable(node);
+diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Fetcher.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Fetcher.java
+index dd3bf5d28f6..76a05ef5e36 100644
+--- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Fetcher.java
++++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Fetcher.java
+@@ -93,6 +93,12 @@ public class Fetcher<K, V> extends AbstractFetch {
+         client.maybeThrowAuthFailure(node);
+     }
+ 
++    // The classic consumer keeps its rule: no fetch to a node while one of its partitions has buffered data.
++    @Override
++    protected boolean prefetch() {
++        return false;
++    }
++
+     public void clearBufferedDataForUnassignedPartitions(Collection<TopicPartition> assignedPartitions) {
+         fetchBuffer.retainAll(new HashSet<>(assignedPartitions));
+     }
+diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/NetworkClientDelegate.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/NetworkClientDelegate.java
+index 730d186fe7e..f0cee7f45c4 100644
+--- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/NetworkClientDelegate.java
++++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/NetworkClientDelegate.java
+@@ -20,7 +20,9 @@ import org.apache.kafka.clients.ApiVersions;
+ import org.apache.kafka.clients.ClientRequest;
+ import org.apache.kafka.clients.ClientResponse;
+ import org.apache.kafka.clients.ClientUtils;
++import org.apache.kafka.clients.DefaultHostResolver;
+ import org.apache.kafka.clients.KafkaClient;
++import org.apache.kafka.clients.ManualMetadataUpdater;
+ import org.apache.kafka.clients.Metadata;
+ import org.apache.kafka.clients.NetworkClientUtils;
+ import org.apache.kafka.clients.RequestCompletionHandler;
+@@ -34,6 +36,7 @@ import org.apache.kafka.common.errors.AuthenticationException;
+ import org.apache.kafka.common.errors.BootstrapResolutionException;
+ import org.apache.kafka.common.errors.DisconnectException;
+ import org.apache.kafka.common.errors.TimeoutException;
++import org.apache.kafka.common.memory.MemoryPool;
+ import org.apache.kafka.common.metrics.Metrics;
+ import org.apache.kafka.common.metrics.Sensor;
+ import org.apache.kafka.common.protocol.Errors;
+@@ -54,7 +57,10 @@ import java.util.Objects;
+ import java.util.Optional;
+ import java.util.Queue;
+ import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.ConcurrentLinkedQueue;
++import java.util.concurrent.atomic.AtomicReferenceArray;
+ import java.util.function.BiConsumer;
++import java.util.function.IntFunction;
+ import java.util.function.Supplier;
+ 
+ import static org.apache.kafka.clients.consumer.internals.ConsumerUtils.CONSUMER_MAX_INFLIGHT_REQUESTS_PER_CONNECTION;
+@@ -77,6 +83,15 @@ public class NetworkClientDelegate implements AutoCloseable {
+     private final boolean notifyMetadataErrorsViaErrorQueue;
+     private boolean bootstrapErrorPropagated = false;
+     private final AsyncConsumerMetrics asyncConsumerMetrics;
++    // The pool that the client reads responses into, or null if the client allocates a new buffer for each one
++    private final ReceiveBufferPool receiveBufferPool;
++    private final LogContext logContext;
++    // Work that the threads of the fetch connections hand to the thread that owns this object
++    private final Queue<Runnable> ownerTasks = new ConcurrentLinkedQueue<>();
++    // Creates the network client of a fetch connection, or null if the connections have no threads of their own
++    private IntFunction<NetworkClientDelegate> laneClientFactory;
++    // Written by the thread that owns this object only
++    private final AtomicReferenceArray<FetchLaneTransport> laneTransports = new AtomicReferenceArray<>(AbstractFetch.FETCH_CONNECTIONS);
+ 
+     public NetworkClientDelegate(
+             final Time time,
+@@ -87,6 +102,25 @@ public class NetworkClientDelegate implements AutoCloseable {
+             final BackgroundEventHandler backgroundEventHandler,
+             final boolean notifyMetadataErrorsViaErrorQueue,
+             final AsyncConsumerMetrics asyncConsumerMetrics) {
++        this(time, config, logContext, client, metadata, backgroundEventHandler, notifyMetadataErrorsViaErrorQueue,
++                asyncConsumerMetrics, null);
++    }
++
++    /**
++     * @param receiveBufferPool the pool that {@code client} reads responses into, or null if there is none.
++     *                          This object closes it.
++     */
++    NetworkClientDelegate(
++            final Time time,
++            final ConsumerConfig config,
++            final LogContext logContext,
++            final KafkaClient client,
++            final Metadata metadata,
++            final BackgroundEventHandler backgroundEventHandler,
++            final boolean notifyMetadataErrorsViaErrorQueue,
++            final AsyncConsumerMetrics asyncConsumerMetrics,
++            final ReceiveBufferPool receiveBufferPool) {
++        this.receiveBufferPool = receiveBufferPool;
+         this.time = time;
+         this.client = client;
+         this.metadata = metadata;
+@@ -98,6 +132,33 @@ public class NetworkClientDelegate implements AutoCloseable {
+         this.metadataError = Optional.empty();
+         this.notifyMetadataErrorsViaErrorQueue = notifyMetadataErrorsViaErrorQueue;
+         this.asyncConsumerMetrics = asyncConsumerMetrics;
++        this.logContext = logContext;
++    }
++
++    boolean hasLaneThreads() {
++        return laneClientFactory != null;
++    }
++
++    /** The thread of a fetch connection. The first call for a connection must come from the thread that owns this object. */
++    FetchLaneTransport laneTransport(int lane) {
++        FetchLaneTransport transport = laneTransports.get(lane - 1);
++        if (transport == null) {
++            transport = new FetchLaneTransport(logContext, time, lane, () -> laneClientFactory.apply(lane));
++            laneTransports.set(lane - 1, transport);
++        }
++        return transport;
++    }
++
++    /** Makes the thread that owns this object run the task. Safe to call from any thread. */
++    void runOnOwnerThread(Runnable task) {
++        ownerTasks.add(task);
++        client.wakeup();
++    }
++
++    private void runOwnerTasks() {
++        Runnable task;
++        while ((task = ownerTasks.poll()) != null)
++            task.run();
+     }
+ 
+     // Visible for testing
+@@ -160,6 +221,7 @@ public class NetworkClientDelegate implements AutoCloseable {
+      * @param onClose       True when the network thread is closing.
+      */
+     public void poll(final long timeoutMs, final long currentTimeMs, boolean onClose) {
++        runOwnerTasks();
+         trySend(currentTimeMs);
+ 
+         long pollTimeoutMs = timeoutMs;
+@@ -167,6 +229,7 @@ public class NetworkClientDelegate implements AutoCloseable {
+             pollTimeoutMs = Math.min(retryBackoffMs, pollTimeoutMs);
+         }
+         this.client.poll(pollTimeoutMs, currentTimeMs);
++        runOwnerTasks();
+         maybePropagateMetadataError();
+         checkDisconnects(currentTimeMs, onClose);
+         asyncConsumerMetrics.recordUnsentRequestsQueueSize(unsentRequests.size(), currentTimeMs);
+@@ -230,7 +293,8 @@ public class NetworkClientDelegate implements AutoCloseable {
+     }
+ 
+     boolean doSend(final UnsentRequest r, final long currentTimeMs) {
+-        Node node = r.node.orElse(client.leastLoadedNode(currentTimeMs).node());
++        // The client of a fetch connection knows no nodes, so it must not be asked for one when the node is given
++        Node node = r.node.isPresent() ? r.node.get() : client.leastLoadedNode(currentTimeMs).node();
+         if (node == null || nodeUnavailable(node)) {
+             log.debug("No broker available to send the request: {}. Retrying.", r);
+             return false;
+@@ -302,8 +366,25 @@ public class NetworkClientDelegate implements AutoCloseable {
+         return client.connectionFailed(node) && client.connectionDelay(node, time.milliseconds()) > 0;
+     }
+ 
++    /**
++     * @return the pool that the client reads responses into, or null if there is none
++     */
++    ReceiveBufferPool receiveBufferPool() {
++        return receiveBufferPool;
++    }
++
+     public void close() throws IOException {
+-        this.client.close();
++        for (int i = 0; i < laneTransports.length(); i++) {
++            FetchLaneTransport transport = laneTransports.get(i);
++            if (transport != null)
++                transport.close();
++        }
++        try {
++            this.client.close();
++        } finally {
++            if (receiveBufferPool != null)
++                receiveBufferPool.close();
++        }
+     }
+ 
+     public long addAll(PollResult pollResult) {
+@@ -487,11 +568,38 @@ public class NetworkClientDelegate implements AutoCloseable {
+                                                            final BackgroundEventHandler backgroundEventHandler,
+                                                            final boolean notifyMetadataErrorsViaErrorQueue,
+                                                            final AsyncConsumerMetrics asyncConsumerMetrics) {
++        return supplier(time, logContext, metadata, config, apiVersions, clientInstanceId, metrics, throttleTimeSensor,
++                clientTelemetrySender, backgroundEventHandler, notifyMetadataErrorsViaErrorQueue, asyncConsumerMetrics,
++                false);
++    }
++
++    /**
++     * Creates a {@link Supplier} for deferred creation during invocation by
++     * {@link ConsumerNetworkThread}.
++     *
++     * @param reuseReceiveBuffers true if the client reads responses into a {@link ReceiveBufferPool}, so that
++     *                            the fetch code can give the buffers of fetch responses back for reuse
++     */
++    public static Supplier<NetworkClientDelegate> supplier(final Time time,
++                                                           final LogContext logContext,
++                                                           final Metadata metadata,
++                                                           final ConsumerConfig config,
++                                                           final ApiVersions apiVersions,
++                                                           final Uuid clientInstanceId,
++                                                           final Metrics metrics,
++                                                           final Sensor throttleTimeSensor,
++                                                           final ClientTelemetrySender clientTelemetrySender,
++                                                           final BackgroundEventHandler backgroundEventHandler,
++                                                           final boolean notifyMetadataErrorsViaErrorQueue,
++                                                           final AsyncConsumerMetrics asyncConsumerMetrics,
++                                                           final boolean reuseReceiveBuffers) {
+         return new CachedSupplier<>() {
+             @Override
+             protected NetworkClientDelegate create() {
++                ReceiveBufferPool receiveBufferPool = reuseReceiveBuffers ? ReceiveBufferPool.forConsumer() : null;
+                 KafkaClient client = ClientUtils.createNetworkClient(config,
+                         config.getList(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG),
++                        config.getString(ConsumerConfig.CLIENT_ID_CONFIG),
+                         clientInstanceId,
+                         metrics,
+                         CONSUMER_METRIC_GROUP_PREFIX,
+@@ -499,10 +607,48 @@ public class NetworkClientDelegate implements AutoCloseable {
+                         apiVersions,
+                         time,
+                         CONSUMER_MAX_INFLIGHT_REQUESTS_PER_CONNECTION,
++                        config.getInt(ConsumerConfig.REQUEST_TIMEOUT_MS_CONFIG),
+                         metadata,
++                        null,
++                        new DefaultHostResolver(),
++                        throttleTimeSensor,
++                        clientTelemetrySender,
++                        receiveBufferPool != null ? receiveBufferPool : MemoryPool.NONE);
++                NetworkClientDelegate delegate = new NetworkClientDelegate(time, config, logContext, client, metadata, backgroundEventHandler,
++                        notifyMetadataErrorsViaErrorQueue, asyncConsumerMetrics, receiveBufferPool);
++                // Only the consumer that reuses receive buffers fetches, see AsyncKafkaConsumer
++                if (reuseReceiveBuffers && AbstractFetch.FETCH_CONNECTIONS > 0)
++                    delegate.laneClientFactory = lane -> createLaneClient(lane, receiveBufferPool);
++                return delegate;
++            }
++
++            // A fetch connection only connects to the node it is given, so its client never asks for metadata.
++            // All connections of a consumer share its pool. The delegate that owns them closes the pool.
++            private NetworkClientDelegate createLaneClient(int lane, ReceiveBufferPool receiveBufferPool) {
++                KafkaClient laneClient = ClientUtils.createNetworkClient(config,
++                        config.getList(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG),
++                        config.getString(ConsumerConfig.CLIENT_ID_CONFIG),
++                        clientInstanceId,
++                        metrics,
++                        CONSUMER_METRIC_GROUP_PREFIX + "-fetch-connection-" + lane,
++                        logContext,
++                        apiVersions,
++                        time,
++                        CONSUMER_MAX_INFLIGHT_REQUESTS_PER_CONNECTION,
++                        config.getInt(ConsumerConfig.REQUEST_TIMEOUT_MS_CONFIG),
++                        null,
++                        new ManualMetadataUpdater() {
++                            @Override
++                            public boolean isBootstrapped() {
++                                return true;   // it never needs the bootstrap servers
++                            }
++                        },
++                        new DefaultHostResolver(),
+                         throttleTimeSensor,
+-                        clientTelemetrySender);
+-                return new NetworkClientDelegate(time, config, logContext, client, metadata, backgroundEventHandler, notifyMetadataErrorsViaErrorQueue, asyncConsumerMetrics);
++                        null,
++                        receiveBufferPool);
++                return new NetworkClientDelegate(time, config, logContext, laneClient, metadata, backgroundEventHandler,
++                        notifyMetadataErrorsViaErrorQueue, asyncConsumerMetrics);
+             }
+         };
+     }
+diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ReceiveBufferPool.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ReceiveBufferPool.java
+new file mode 100644
+index 00000000000..049e4ae8537
+--- /dev/null
++++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ReceiveBufferPool.java
+@@ -0,0 +1,233 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements. See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License. You may obtain a copy of the License at
++ *
++ *    http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.kafka.clients.consumer.internals;
++
++import org.apache.kafka.common.memory.MemoryPool;
++
++import java.nio.ByteBuffer;
++import java.util.ArrayList;
++import java.util.Map;
++import java.util.WeakHashMap;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.atomic.AtomicLong;
++
++/**
++ * Arrays for large responses (in practice: fetch responses) that are used again once the fetch code has proven
++ * that nothing reads the response any more.
++ *
++ * <p>Without this pool, every fetch response is read into a new array of the size of the response. Such arrays
++ * are often several megabytes, and the garbage collector handles them as a special, expensive kind of object.
++ *
++ * <p>The rule that keeps this safe: an array comes back only through a {@link Lease}. A lease gives the array
++ * back only if every part of the response was read to its end and no record that was handed out can still
++ * point into the array. In every other case the array is dropped and collected as before. Not giving an array
++ * back is always safe. Giving it back too early would corrupt records that the application holds.
++ */
++final class ReceiveBufferPool implements MemoryPool {
++
++    /**
++     * Free arrays of all pools of this JVM together stay within this many bytes, however many consumers there are.
++     */
++    private static final long JVM_MAX_RETAINED_BYTES = Runtime.getRuntime().maxMemory() / 16;
++    /** Bytes in the free lists of all pools of this JVM. It is only a count and holds no array. */
++    private static final AtomicLong JVM_RETAINED_BYTES = new AtomicLong();
++
++    /** Smaller responses get a plain new buffer. They are cheap for the garbage collector. */
++    static final int MIN_POOLED_BYTES = 256 * 1024;
++    private static final int MAX_SLACK_BYTES = 1024 * 1024;
++
++    private final long maxRetainedBytes;
++    private final ArrayList<byte[]> free = new ArrayList<>();
++    /**
++     * Arrays handed out that may still come back. The map is weak, so an array whose lease is never released is
++     * still collected. G1 cannot free an array of this size in a young collection while it has an entry here, so
++     * {@link #abandon(byte[])} removes the entry as soon as it is known that the array will not come back.
++     */
++    private final Map<byte[], Boolean> handedOut = new WeakHashMap<>();
++    private long retainedBytes;
++    private boolean closed;
++
++    /**
++     * A pool for one consumer. Arrays are never shared between consumers.
++     */
++    static ReceiveBufferPool forConsumer() {
++        return new ReceiveBufferPool(JVM_MAX_RETAINED_BYTES);
++    }
++
++    /**
++     * @param maxRetainedBytes the most bytes this pool keeps in its free list
++     */
++    ReceiveBufferPool(long maxRetainedBytes) {
++        this.maxRetainedBytes = maxRetainedBytes;
++    }
++
++    @Override
++    public ByteBuffer tryAllocate(int sizeBytes) {
++        if (sizeBytes < MIN_POOLED_BYTES)
++            return ByteBuffer.allocate(sizeBytes);
++        byte[] array = null;
++        synchronized (this) {
++            // Take the smallest free array that fits. An array that is much larger than needed stays free for a
++            // larger response.
++            int best = -1;
++            for (int i = 0; i < free.size(); i++) {
++                int length = free.get(i).length;
++                if (length >= sizeBytes && length - sizeBytes <= Math.max(sizeBytes, MAX_SLACK_BYTES)
++                        && (best < 0 || length < free.get(best).length))
++                    best = i;
++            }
++            if (best >= 0) {
++                array = free.remove(best);
++                forget(array.length);
++            }
++        }
++        // A new array has exactly the requested size, as without the pool. A response whose array is never given
++        // back then costs no more than before.
++        if (array == null)
++            array = new byte[sizeBytes];
++        synchronized (this) {
++            handedOut.put(array, Boolean.TRUE);
++        }
++        // A buffer of exactly the requested size, which starts at the first byte of the array.
++        return ByteBuffer.wrap(array, 0, sizeBytes).slice();
++    }
++
++    /**
++     * Does nothing. The network layer calls it when it is done with a response, but it cannot know whether the
++     * records of the response are still in use. Arrays come back through {@link Lease} instead.
++     */
++    @Override
++    public void release(ByteBuffer previouslyAllocated) {
++    }
++
++    /**
++     * Takes back an array of this pool that nothing reads any more. Arrays from elsewhere are ignored, and so is
++     * an array that is given back a second time.
++     */
++    synchronized void recycle(byte[] array) {
++        if (handedOut.remove(array) == null)
++            return;
++        if (closed || array.length > maxRetainedBytes)
++            return;
++        // The pools of the other consumers already fill the share of the heap. Do not drop own arrays for it.
++        if (retainedBytes + array.length <= maxRetainedBytes
++                && JVM_RETAINED_BYTES.get() + array.length > JVM_MAX_RETAINED_BYTES)
++            return;
++        // Over the bound of this pool: the arrays that have waited longest go first. No response asked for their
++        // size lately, so the pool follows a change of the response size.
++        while (retainedBytes + array.length > maxRetainedBytes)
++            forget(free.remove(0).length);
++        if (JVM_RETAINED_BYTES.addAndGet(array.length) > JVM_MAX_RETAINED_BYTES) {
++            JVM_RETAINED_BYTES.addAndGet(-array.length);
++            return;
++        }
++        free.add(array);
++        retainedBytes += array.length;
++    }
++
++    /** Stops tracking an array that must never be used again. After this, {@link #recycle(byte[])} ignores it. */
++    private synchronized void abandon(byte[] array) {
++        handedOut.remove(array);
++    }
++
++    private void forget(int length) {
++        retainedBytes -= length;
++        JVM_RETAINED_BYTES.addAndGet(-length);
++    }
++
++    /** Drops the free arrays. Arrays that are given back later are dropped as well. */
++    synchronized void close() {
++        closed = true;
++        free.clear();
++        JVM_RETAINED_BYTES.addAndGet(-retainedBytes);
++        retainedBytes = 0;
++    }
++
++    // Visible for testing
++    synchronized boolean handedOut(byte[] array) {
++        return handedOut.containsKey(array);
++    }
++
++    // Visible for testing
++    synchronized long retainedBytes() {
++        return retainedBytes;
++    }
++
++    @Override
++    public long size() {
++        return Long.MAX_VALUE;
++    }
++
++    @Override
++    public long availableMemory() {
++        return Long.MAX_VALUE;
++    }
++
++    @Override
++    public boolean isOutOfMemory() {
++        return false;
++    }
++
++    /**
++     * Tracks the parts of one response. Each {@link CompletedFetch} of the response is one part. The array goes
++     * back to the pool when the creator and every part have called {@link #release()}, and nobody called
++     * {@link #taint()}.
++     */
++    static final class Lease {
++        private final ReceiveBufferPool pool;
++        // Starts at 1 for the creator, so that the array cannot go back while parts are still being added.
++        private final AtomicInteger holders = new AtomicInteger(1);
++        private volatile byte[] array;
++        private volatile boolean tainted;
++
++        Lease(ReceiveBufferPool pool) {
++            this.pool = pool;
++        }
++
++        /**
++         * Adds one part of the response, whose bytes are in the given buffer. Call it on the thread that creates
++         * the lease, before the part is shared with other threads.
++         */
++        void attach(ByteBuffer buffer) {
++            holders.incrementAndGet();
++            if (buffer == null || !buffer.hasArray()) {
++                tainted = true;
++                return;
++            }
++            byte[] a = buffer.array();
++            if (array == null)
++                array = a;
++            else if (array != a)
++                tainted = true;
++        }
++
++        /** Somebody may still read the array, so it must never go back to the pool. */
++        void taint() {
++            tainted = true;
++        }
++
++        /** Called once by the creator and once by each part. */
++        void release() {
++            if (holders.decrementAndGet() != 0 || array == null)
++                return;
++            if (tainted)
++                pool.abandon(array);
++            else
++                pool.recycle(array);
++        }
++    }
++}
+diff --git a/clients/src/main/java/org/apache/kafka/common/header/internals/RecordHeaders.java b/clients/src/main/java/org/apache/kafka/common/header/internals/RecordHeaders.java
+index 211c034e86f..a9bf5ea800e 100644
+--- a/clients/src/main/java/org/apache/kafka/common/header/internals/RecordHeaders.java
++++ b/clients/src/main/java/org/apache/kafka/common/header/internals/RecordHeaders.java
+@@ -28,7 +28,10 @@ import java.util.Objects;
+ 
+ public class RecordHeaders implements Headers {
+ 
+-    private final List<Header> headers;
++    private static final List<Header> NO_HEADERS = List.of();
++
++    // NO_HEADERS until the first header is added, because most records have no headers
++    private List<Header> headers;
+     private volatile boolean isReadOnly;
+ 
+     public RecordHeaders() {
+@@ -36,8 +39,10 @@ public class RecordHeaders implements Headers {
+     }
+ 
+     public RecordHeaders(Header[] headers) {
+-        this.headers = new ArrayList<>();
+-        if (headers != null) {
++        if (headers == null || headers.length == 0) {
++            this.headers = NO_HEADERS;
++        } else {
++            this.headers = new ArrayList<>(headers.length);
+             for (Header header : headers) {
+                 Objects.requireNonNull(header, "Header cannot be null.");
+                 this.headers.add(header);
+@@ -48,7 +53,7 @@ public class RecordHeaders implements Headers {
+     public RecordHeaders(Iterable<Header> headers) {
+         //Use efficient copy constructor if possible, fallback to iteration otherwise
+         if (headers == null) {
+-            this.headers = new ArrayList<>();
++            this.headers = NO_HEADERS;
+         } else if (headers instanceof RecordHeaders) {
+             this.headers = new ArrayList<>(((RecordHeaders) headers).headers);
+         } else {
+@@ -64,6 +69,8 @@ public class RecordHeaders implements Headers {
+     public Headers add(Header header) throws IllegalStateException {
+         Objects.requireNonNull(header, "Header cannot be null.");
+         canWrite();
++        if (headers == NO_HEADERS)
++            headers = new ArrayList<>();
+         headers.add(header);
+         return this;
+     }
+diff --git a/clients/src/main/java/org/apache/kafka/common/record/internal/DefaultRecord.java b/clients/src/main/java/org/apache/kafka/common/record/internal/DefaultRecord.java
+index 3b7ff692123..726e602fb3f 100644
+--- a/clients/src/main/java/org/apache/kafka/common/record/internal/DefaultRecord.java
++++ b/clients/src/main/java/org/apache/kafka/common/record/internal/DefaultRecord.java
+@@ -485,7 +485,7 @@ public class DefaultRecord implements Record {
+         }
+     }
+ 
+-    private static Header[] readHeaders(ByteBuffer buffer, int numHeaders) {
++    static Header[] readHeaders(ByteBuffer buffer, int numHeaders) {
+         Header[] headers = new Header[numHeaders];
+         for (int i = 0; i < numHeaders; i++) {
+             int headerKeySize = ByteUtils.readVarint(buffer);
+diff --git a/clients/src/main/java/org/apache/kafka/common/record/internal/DefaultRecordBatch.java b/clients/src/main/java/org/apache/kafka/common/record/internal/DefaultRecordBatch.java
+index b43a2f9700d..5d3f4dfa9f7 100644
+--- a/clients/src/main/java/org/apache/kafka/common/record/internal/DefaultRecordBatch.java
++++ b/clients/src/main/java/org/apache/kafka/common/record/internal/DefaultRecordBatch.java
+@@ -32,6 +32,7 @@ import java.io.IOException;
+ import java.io.InputStream;
+ import java.nio.BufferUnderflowException;
+ import java.nio.ByteBuffer;
++import java.util.Arrays;
+ import java.util.Collections;
+ import java.util.Iterator;
+ import java.util.NoSuchElementException;
+@@ -353,6 +354,47 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
+             return uncompressedIterator();
+     }
+ 
++    /**
++     * Returns an iterator over the records of this batch that does not create any object for each record.
++     * {@code next()} always returns the same {@link Record}, updated to describe the next record. The buffers
++     * returned by {@link Record#key()} and {@link Record#value()} are also reused: they are valid only until the
++     * next call to {@code next()} or {@code close()}, so a caller that keeps them must copy them. The headers
++     * returned by {@link Record#headers()} point into the bytes of the batch, or into the decompression array.
++     *
++     * <p>A compressed batch is decompressed in full when this method is called, into {@code decompressionArray}
++     * if it is large enough. See {@link ReusingRecordIterator#decompressionArray()} for how to use it again.
++     *
++     * @param decompressionArray an array that nothing points into any more, or null to allocate a new one
++     */
++    public ReusingRecordIterator reusingIterator(BufferSupplier bufferSupplier, byte[] decompressionArray) {
++        final ByteBuffer records;
++        if (isCompressed()) {
++            records = decompressedRecords(bufferSupplier, decompressionArray);
++        } else {
++            records = this.buffer.duplicate();
++            records.position(RECORDS_OFFSET);
++        }
++        return new ReusingRecordIterator(records, isCompressed() ? records.array() : null);
++    }
++
++    private ByteBuffer decompressedRecords(BufferSupplier bufferSupplier, byte[] decompressionArray) {
++        byte[] out = decompressionArray != null ? decompressionArray : new byte[Math.max(1024, 4 * sizeInBytes())];
++        int size = 0;
++        try (InputStream in = recordInputStream(bufferSupplier)) {
++            while (true) {
++                if (size == out.length)
++                    out = Arrays.copyOf(out, 2 * out.length);
++                int read = in.read(out, size, out.length - size);
++                if (read < 0)
++                    break;
++                size += read;
++            }
++        } catch (IOException e) {
++            throw new KafkaException("Failed to decompress record stream", e);
++        }
++        return ByteBuffer.wrap(out, 0, size);
++    }
++
+     @Override
+     public void setLastOffset(long offset) {
+         buffer.putLong(BASE_OFFSET_OFFSET, offset - lastOffsetDelta());
+@@ -610,6 +652,233 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
+ 
+     }
+ 
++    /**
++     * The iterator returned by {@link #reusingIterator(BufferSupplier, byte[])}.
++     */
++    public final class ReusingRecordIterator extends RecordIterator {
++        private final ByteBuffer buffer;
++        private final byte[] decompressionArray;
++        private final ReusableRecord record;
++        private boolean readHeaders;
++
++        private ReusingRecordIterator(ByteBuffer buffer, byte[] decompressionArray) {
++            super();
++            this.buffer = buffer;
++            this.decompressionArray = decompressionArray;
++            this.record = new ReusableRecord(buffer);
++        }
++
++        /**
++         * The array the batch was decompressed into, or null if the batch is not compressed. After the caller has
++         * read all records it needs and copied every key and value it keeps, it may pass the array to the next
++         * call of {@link #reusingIterator(BufferSupplier, byte[])}, unless {@link #readHeaders()} is true.
++         */
++        public byte[] decompressionArray() {
++            return decompressionArray;
++        }
++
++        /**
++         * True if a record read so far has headers. Headers point into the records, so the decompression array
++         * must not be used again once a record with headers was read from it.
++         */
++        public boolean readHeaders() {
++            return readHeaders;
++        }
++
++        @Override
++        protected Record readNext(long baseOffset, long baseTimestamp, int baseSequence, Long logAppendTime) {
++            try {
++                record.readFrom(baseOffset, baseTimestamp, baseSequence, logAppendTime);
++                if (record.headers().length > 0)
++                    readHeaders = true;
++                return record;
++            } catch (BufferUnderflowException e) {
++                throw new InvalidRecordException("Incorrect declared batch size, premature EOF reached");
++            }
++        }
++
++        @Override
++        protected boolean ensureNoneRemaining() {
++            return !buffer.hasRemaining();
++        }
++
++        @Override
++        public void close() {}
++    }
++
++    /**
++     * A record that is read from a buffer of uncompressed records without copying the key, the value or the
++     * headers. It follows the record format that {@link DefaultRecord#readFrom(ByteBuffer, long, long, int, Long)}
++     * reads, and does the same checks. {@link #key()} and {@link #value()} return two views of the buffer that
++     * are reused for every record.
++     */
++    private static final class ReusableRecord implements Record {
++        private final ByteBuffer buffer;
++        private final ByteBuffer keyView;
++        private final ByteBuffer valueView;
++        private int sizeInBytes;
++        private long offset;
++        private long timestamp;
++        private int sequence;
++        private int keyPosition;
++        private int keySize;
++        private int valuePosition;
++        private int valueSize;
++        private Header[] headers;
++
++        ReusableRecord(ByteBuffer buffer) {
++            this.buffer = buffer;
++            this.keyView = buffer.duplicate();
++            this.valueView = buffer.duplicate();
++        }
++
++        /**
++         * Reads the record at the position of the buffer and moves the buffer to the next record.
++         */
++        void readFrom(long baseOffset, long baseTimestamp, int baseSequence, Long logAppendTime) {
++            int sizeOfBodyInBytes = ByteUtils.readVarint(buffer);
++            if (buffer.remaining() < sizeOfBodyInBytes)
++                throw new InvalidRecordException("Invalid record size: expected " + sizeOfBodyInBytes +
++                    " bytes in record payload, but instead the buffer has only " + buffer.remaining() +
++                    " remaining bytes.");
++            try {
++                int recordStart = buffer.position();
++                buffer.get(); // record attributes are not used
++                long timestampDelta = ByteUtils.readVarlong(buffer);
++                timestamp = logAppendTime != null ? logAppendTime : baseTimestamp + timestampDelta;
++
++                int offsetDelta = ByteUtils.readVarint(buffer);
++                offset = baseOffset + offsetDelta;
++                sequence = baseSequence >= 0 ?
++                        incrementSequence(baseSequence, offsetDelta) :
++                        RecordBatch.NO_SEQUENCE;
++
++                keySize = ByteUtils.readVarint(buffer);
++                keyPosition = skip(keySize);
++                keySize = Math.max(keySize, -1);
++
++                valueSize = ByteUtils.readVarint(buffer);
++                valuePosition = skip(valueSize);
++                valueSize = Math.max(valueSize, -1);
++
++                int numHeaders = ByteUtils.readVarint(buffer);
++                if (numHeaders < 0)
++                    throw new InvalidRecordException("Found invalid number of record headers " + numHeaders);
++                if (numHeaders > buffer.remaining())
++                    throw new InvalidRecordException("Found invalid number of record headers. " + numHeaders + " is larger than the remaining size of the buffer");
++                headers = numHeaders == 0 ? Record.EMPTY_HEADERS : DefaultRecord.readHeaders(buffer, numHeaders);
++
++                // validate whether we have read all header bytes in the current record
++                if (buffer.position() - recordStart != sizeOfBodyInBytes)
++                    throw new InvalidRecordException("Invalid record size: expected to read " + sizeOfBodyInBytes +
++                            " bytes in record payload, but instead read " + (buffer.position() - recordStart));
++
++                sizeInBytes = ByteUtils.sizeOfVarint(sizeOfBodyInBytes) + sizeOfBodyInBytes;
++            } catch (BufferUnderflowException | IllegalArgumentException e) {
++                throw new InvalidRecordException("Found invalid record structure", e);
++            }
++        }
++
++        /**
++         * Moves the buffer past a field of the given size and returns the position where the field starts.
++         * A negative size means a null field, which takes no bytes.
++         */
++        private int skip(int size) {
++            int position = buffer.position();
++            if (size > 0)
++                buffer.position(position + size);
++            return position;
++        }
++
++        private static ByteBuffer view(ByteBuffer view, int position, int size) {
++            if (size < 0)
++                return null;
++            view.clear();
++            view.position(position);
++            view.limit(position + size);
++            return view;
++        }
++
++        @Override
++        public long offset() {
++            return offset;
++        }
++
++        @Override
++        public int sequence() {
++            return sequence;
++        }
++
++        @Override
++        public int sizeInBytes() {
++            return sizeInBytes;
++        }
++
++        @Override
++        public long timestamp() {
++            return timestamp;
++        }
++
++        @Override
++        public void ensureValid() {}
++
++        @Override
++        public int keySize() {
++            return keySize;
++        }
++
++        @Override
++        public boolean hasKey() {
++            return keySize >= 0;
++        }
++
++        @Override
++        public ByteBuffer key() {
++            return view(keyView, keyPosition, keySize);
++        }
++
++        @Override
++        public int valueSize() {
++            return valueSize;
++        }
++
++        @Override
++        public boolean hasValue() {
++            return valueSize >= 0;
++        }
++
++        @Override
++        public ByteBuffer value() {
++            return view(valueView, valuePosition, valueSize);
++        }
++
++        @Override
++        public boolean hasMagic(byte magic) {
++            return magic >= MAGIC_VALUE_V2;
++        }
++
++        @Override
++        public boolean isCompressed() {
++            return false;
++        }
++
++        @Override
++        public boolean hasTimestampType(TimestampType timestampType) {
++            return false;
++        }
++
++        @Override
++        public Header[] headers() {
++            return headers;
++        }
++
++        @Override
++        public String toString() {
++            return String.format("ReusableRecord(offset=%d, timestamp=%d, keySize=%d, valueSize=%d)",
++                    offset, timestamp, keySize, valueSize);
++        }
++    }
++
+     // visible for testing
+     abstract class StreamRecordIterator extends RecordIterator {
+         private final InputStream inputStream;

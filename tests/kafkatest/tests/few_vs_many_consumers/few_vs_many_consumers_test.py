@@ -35,12 +35,17 @@ from kafkatest.tests.few_vs_many_consumers import analysis
 # The versions of the client. "patch" is a file in the directory versions, a change of clients/src/main/java of this
 # branch; None is the branch as it is. To replace a version, replace its patch. "properties" are -D options of the
 # consumers of the version, "properties_by_cpus" more of them for a consumer with that number of CPUs, for example
-# {4: {"some.decoder.threads": 2}, 2: {"some.decoder.threads": 1}}.
+# {4: {"some.decoder.threads": 2}, 2: {"some.decoder.threads": 1}}. The test also counts the threads that decode.
+# new: half as many decoder threads as CPUs, which is also what it does without the option.
+# per_connection: one connection for fetches to the broker, whose thread receives and decodes. Its decoder threads are
+# not used then, but with 0 of them the thread of the connection would not decode either.
 # A version whose patch is not there yet is left out, and the summary says so.
 VERSIONS = {
     "old": {"patch": None, "properties": {}, "properties_by_cpus": {}},
-    "new": {"patch": "new.patch", "properties": {}, "properties_by_cpus": {}},
-    "per_connection": {"patch": "per_connection.patch", "properties": {}, "properties_by_cpus": {}},
+    "new": {"patch": "new.patch", "properties": {},
+            "properties_by_cpus": {4: {"c3x.decoderThreads": 2}, 2: {"c3x.decoderThreads": 1}}},
+    "per_connection": {"patch": "per_connection.patch", "properties_by_cpus": {},
+                       "properties": {"c3x.connections": 1, "c3x.decodeOnConnection": "true", "c3x.decoderThreads": 1}},
 }
 
 # (version, consumers). The consumers of a cell share the CPUs of the clients equally; 0 is one consumer for each CPU.

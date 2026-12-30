@@ -68,6 +68,7 @@ public class Bench {
     static volatile long[] published = new long[5];
     static volatile int assigned;
     static volatile long lastAssignmentMillis;
+    static volatile int decoderThreads, connectionThreads;                              // the most in any second
 
     /** The work of the application: it reads all bytes of the value. */
     static long hash(byte[] value) {
@@ -179,6 +180,7 @@ public class Bench {
                 else if (ahead < -200_000_000L) { paceStart = System.nanoTime(); paceBytes = bytes; }   // no burst to catch up
             }
         }
+        System.out.println("THREADS " + decoderThreads + " " + connectionThreads);
         System.out.println("DONE " + errors + " " + passes + " " + badPasses);
     }
 
@@ -196,6 +198,8 @@ public class Bench {
                     max = buffered < 0 ? -1 : Math.max(max, buffered);
                     Thread.sleep(Math.min(100, end - now));
                 }
+                decoderThreads = Math.max(decoderThreads, threads("consumer-fetch-decoder-"));
+                connectionThreads = Math.max(connectionThreads, threads("consumer-fetch-connection-"));
                 long[] v = published;
                 System.out.println("T " + System.currentTimeMillis() + " " + v[0] + " " + v[1] + " " + assigned + " " + lastAssignmentMillis + " " + fetches(c)
                         + " " + heapPeak() + " " + sum / Math.max(1, samples) + " " + max);
@@ -204,6 +208,13 @@ public class Bench {
         } catch (InterruptedException | RuntimeException e) {
             System.out.println("TICKER " + e);
         }
+    }
+
+    static int threads(String prefix) {
+        Thread[] all = new Thread[Thread.activeCount() + 16];
+        int found = 0;
+        for (int i = Thread.enumerate(all) - 1; i >= 0; i--) if (all[i].getName().startsWith(prefix)) found++;
+        return found;
     }
 
     /** The parts of the heap need not have their peaks at the same time, so this is an upper limit. */

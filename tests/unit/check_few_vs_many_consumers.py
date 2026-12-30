@@ -34,7 +34,7 @@ def role(cpu, busy, stolen=0.0, disk=0, jit=0.0):
 
 
 def client(cpu=12.0, mib_s=50, **kwargs):
-    lines = ["CODE /v/classes/ 1"] + ["T %d 0 %d 2 900000 %d %d 10 20" % (s * 1000, (s - 990) * mib_s * 2 ** 20, s, 100 + s % 10) for s in range(990, 1033)] + ["DONE 0 1 0"]
+    lines = ["CODE /v/classes/ 1"] + ["T %d 0 %d 2 900000 %d %d 10 20" % (s * 1000, (s - 990) * mib_s * 2 ** 20, s, 100 + s % 10) for s in range(990, 1033)] + ["THREADS 2 1", "DONE 0 1 0"]
     return dict(role(cpu, kwargs.pop("busy", cpu), **kwargs), exit_codes=[0, 0], errors=["", ""], output=[lines, lines], rss={"7": 5}, connections={"1": 9000, "2": 9000, "3": 4, "4": 0})
 
 
@@ -78,6 +78,7 @@ class CheckFewVsManyConsumers(object):
         assert r["target_share"] == pytest.approx(1)
         assert (r["connections"], r["fetch_connections"]) == (4, 2)
         assert (r["heap_peak_bytes"], r["buffered_mean_bytes"], r["buffered_max_bytes"]) == (218, 20, 40)
+        assert (r["decoder_threads"], r["connection_threads"]) == (2, 1)
 
     @pytest.mark.parametrize("measured, reason", [
         ((client(stolen=0.7), role(6.0, 6.0)), "steal on the CPUs of the clients"),

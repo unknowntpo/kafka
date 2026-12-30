@@ -176,11 +176,16 @@ def evaluate(client, broker, cell):
     """
     errors = ["exit code %s: %s" % (c, e[-300:]) for c, e in zip(client["exit_codes"], client["errors"]) if c != 0]
     ticks, settled, partitions, fetches = [], 0, 0, 0
+    decoders, connection_threads = [], []
     heap, buffered_mean, buffered_max = 0, 0, 0        # sums over the consumers; None if a version does not tell
     for cpus, lines in zip(cell["consumers"], client["output"]):
         code = [line.split() for line in lines if line.startswith("CODE ")]
         if not code or code[0][1] != cell["classes"] or int(code[0][2]) != len(cpus):
             errors.append("runs other code or on other CPUs than expected: %s" % code)
+        threads = [line.split() for line in lines if line.startswith("THREADS ")]
+        if threads:
+            decoders.append(int(threads[0][1]))
+            connection_threads.append(int(threads[0][2]))
         done = [line.split() for line in lines if line.startswith("DONE ")]
         if done and (done[0][1] != "0" or done[0][3] != "0"):
             errors.append("wrong records: %s" % done[0])
@@ -216,6 +221,8 @@ def evaluate(client, broker, cell):
          "jit_share": c["groups"].get("jit", 0.0) / c["cpu"],
          "disk_read_bytes": b["disk"], "rss_bytes": sum(v or 0 for v in client["rss"].values()),
          "heap_peak_bytes": heap, "buffered_mean_bytes": buffered_mean, "buffered_max_bytes": buffered_max,
+         # Of each consumer, as counted while it ran. A version without such threads has 0.
+         "decoder_threads": max(decoders, default=0), "connection_threads": max(connection_threads, default=0),
          "connections": len(client["connections"]),
          "fetch_connections": sum(x > RULES["fetch_connection_share"] * sum(client["connections"].values())
                                   for x in client["connections"].values()), "fetches_s": fetches, "steal_share": {}, "other_programs_share": {},
@@ -358,7 +365,8 @@ def claims(runs, limited, first, again, new="one_new"):
 def medians(runs):
     """The table of a job: the median of the valid rounds for each cell."""
     keys = ("mib_s", "target_share", "total_s_gib", "client_s_gib", "broker_s_gib", "total_without_jit_s_gib", "jit_share",
-            "rss_bytes", "heap_peak_bytes", "buffered_mean_bytes", "buffered_max_bytes", "connections", "fetch_connections", "fetches_s")
+            "rss_bytes", "heap_peak_bytes", "buffered_mean_bytes", "buffered_max_bytes", "connections", "fetch_connections", "fetches_s",
+            "decoder_threads", "connection_threads")
     return {cell: dict({k: statistics.median(r[k] for r in rounds.values()) for k in keys if all(r.get(k) is not None for r in rounds.values())},
                        rounds=len(rounds)) for cell, rounds in valid(runs).items()}
 

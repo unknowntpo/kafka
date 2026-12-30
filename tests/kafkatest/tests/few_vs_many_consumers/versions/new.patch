@@ -13,11 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# The version "new": commit ec36700940, as a change of clients/src/main/java on trunk 33ad0889c2.
+# The version "new": the complete version with decoder threads,
+# commit d39155624a, as a change of clients/src/main/java on trunk 33ad0889c2.
 # git apply skips these lines.
 
 diff --git a/clients/src/main/java/org/apache/kafka/clients/ClientUtils.java b/clients/src/main/java/org/apache/kafka/clients/ClientUtils.java
-index 9dd7270811..a9408308eb 100644
+index 9dd72708118..a9408308eb9 100644
 --- a/clients/src/main/java/org/apache/kafka/clients/ClientUtils.java
 +++ b/clients/src/main/java/org/apache/kafka/clients/ClientUtils.java
 @@ -22,10 +22,12 @@ import org.apache.kafka.common.config.AbstractConfig;
@@ -92,7 +93,7 @@ index 9dd7270811..a9408308eb 100644
              BootstrapConfiguration bootstrapConfiguration = bootstrapConfiguration(config, bootstrapServers);
  
 diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractFetch.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractFetch.java
-index 302d54c8f4..08ab5be427 100644
+index 302d54c8f4e..58041d2891e 100644
 --- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractFetch.java
 +++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractFetch.java
 @@ -32,6 +32,7 @@ import org.apache.kafka.common.internals.IdempotentCloser;
@@ -131,16 +132,16 @@ index 302d54c8f4..08ab5be427 100644
              final FetchMetricsAggregator metricAggregator = new FetchMetricsAggregator(metricsManager, partitions);
  
              Map<TopicPartition, Metadata.LeaderIdAndEpoch> partitionsWithUpdatedLeaderInfo = new HashMap<>();
++            long responseBytes = 0;
 +            // Lets the buffer of this response go back to the pool once every fetch made from it is done with it.
 +            // If this method fails before the end, the lease keeps its hold and the buffer is never reused.
 +            ReceiveBufferPool receiveBufferPool = receiveBufferPool();
 +            ReceiveBufferPool.Lease receiveLease = receiveBufferPool != null ? new ReceiveBufferPool.Lease(receiveBufferPool) : null;
-+            long responseBytes = 0;
 +
              for (Map.Entry<TopicPartition, FetchResponseData.PartitionData> entry : responseData.entrySet()) {
                  TopicPartition partition = entry.getKey();
                  FetchRequest.PartitionData requestData = data.sessionPartitions().get(partition);
-@@ -222,9 +229,21 @@ public abstract class AbstractFetch implements Closeable {
+@@ -222,9 +229,22 @@ public abstract class AbstractFetch implements Closeable {
                          partitionData,
                          metricAggregator,
                          fetchOffset);
@@ -157,12 +158,13 @@ index 302d54c8f4..08ab5be427 100644
  
 +            if (receiveLease != null)
 +                receiveLease.release();
++
 +            lastResponseBytes.put(fetchTarget.id(), responseBytes);
 +
              if (!partitionsWithUpdatedLeaderInfo.isEmpty()) {
                  List<Node> leaderNodes = new ArrayList<>();
  
-@@ -331,24 +350,6 @@ public abstract class AbstractFetch implements Closeable {
+@@ -331,24 +351,6 @@ public abstract class AbstractFetch implements Closeable {
          return request;
      }
  
@@ -187,7 +189,7 @@ index 302d54c8f4..08ab5be427 100644
      /**
       * Determine from which replica to read: the <i>preferred</i> or the <i>leader</i>. The preferred replica is used
       * iff:
-@@ -425,26 +426,18 @@ public abstract class AbstractFetch implements Closeable {
+@@ -425,26 +427,26 @@ public abstract class AbstractFetch implements Closeable {
          long currentTimeMs = time.milliseconds();
          Map<String, Uuid> topicIds = metadata.topicIds();
  
@@ -206,25 +208,32 @@ index 302d54c8f4..08ab5be427 100644
 -            // to remain parked until bounded by other mechanisms (such as heartbeat interval or poll timeout).
 -            boolean canWakeBufferIfNoFetchRequestsToSend = subscriptions.hasFetchablePartitions(tp -> true);
 -            return new FetchRequestPreparationResult(Map.of(), canWakeBufferIfNoFetchRequestsToSend);
--        }
 +        // This is the data that is buffered and not yet consumed, for each partition that has such data
 +        Map<TopicPartition, FetchBuffer.BufferedState> buffered = fetchBuffer.bufferedStates();
- 
--        Set<Integer> bufferedNodes = bufferedNodes(buffered, currentTimeMs);
++
 +        // With prefetch, a partition that has buffered data is a candidate too. Without it, only the partitions
 +        // that have no buffered data are candidates.
-+        List<TopicPartition> fetchablePartitions = prefetchEnabled()
++        List<TopicPartition> fetchablePartitions = prefetch()
 +                ? subscriptions.fetchablePartitions(tp -> true)
 +                : subscriptions.fetchablePartitions(tp -> !buffered.containsKey(tp));
++
++        if (fetchablePartitions.isEmpty()) {
++            // If no partitions are fetchable at all (for example, no assignment yet, invalid positions, or
++            // paused), the state will not change until some external event occurs, so an immediate wakeup
++            // would only busy-loop the caller rather than allowing it to remain parked until bounded by other
++            // mechanisms (such as heartbeat interval or poll timeout).
++            return new FetchRequestPreparationResult(Map.of(), false);
+         }
+ 
+-        Set<Integer> bufferedNodes = bufferedNodes(buffered, currentTimeMs);
++        Set<Integer> blockedNodes = prefetchBlockedNodes(buffered, currentTimeMs);
  
 -        for (TopicPartition partition : unbuffered) {
-+        Set<Integer> blockedNodes = prefetchBlockedNodes(buffered, currentTimeMs);
-+
 +        for (TopicPartition partition : fetchablePartitions) {
              ConsumerSubscriptionState.FetchPosition position = positionForPartition(partition);
              Optional<Node> nodeOpt = maybeNodeForPosition(partition, position, currentTimeMs);
  
-@@ -462,11 +455,11 @@ public abstract class AbstractFetch implements Closeable {
+@@ -462,11 +464,11 @@ public abstract class AbstractFetch implements Closeable {
              } else if (nodesWithPendingFetchRequests.contains(node.id())) {
                  // If there's already an inflight request for this node, don't issue another request.
                  log.trace("Skipping fetch for partition {} because previous request to {} has not been processed", partition, node);
@@ -241,7 +250,7 @@ index 302d54c8f4..08ab5be427 100644
                  log.trace("Skipping fetch for partition {} because its leader node {} hosts buffered partitions", partition, node);
              } else {
                  // if there is a leader and no in-flight requests, issue a new fetch
-@@ -475,25 +468,63 @@ public abstract class AbstractFetch implements Closeable {
+@@ -475,25 +477,61 @@ public abstract class AbstractFetch implements Closeable {
                      return fetchSessionHandler.newBuilder();
                  });
                  Uuid topicId = topicIds.getOrDefault(partition.topic(), Uuid.ZERO_UUID);
@@ -274,12 +283,10 @@ index 302d54c8f4..08ab5be427 100644
 -        // the resulting request map is empty; otherwise the caller ignores this flag.
 -        return new FetchRequestPreparationResult(convert(fetchable), false);
 +        // If no request can be sent but a fetchable partition has buffered data, this is a safe point to wake
-+        // the buffer immediately because progress can be made by consuming the buffered data. If no partitions
-+        // are fetchable at all (for example, no assignment yet, invalid positions, or paused), the state will
-+        // not change until some external event occurs. If nothing is buffered and every partition was skipped
-+        // (for example, due to reconnect backoff or an in-flight request), the state will only change over
-+        // time. In both cases an immediate wakeup would just busy-loop the caller instead of allowing it to
-+        // remain parked until bounded by other mechanisms (such as heartbeat interval or poll timeout).
++        // the buffer immediately because progress can be made by consuming the buffered data. If nothing is
++        // buffered and every partition was skipped (for example, due to reconnect backoff or an in-flight
++        // request), the state will only change over time. An immediate wakeup would therefore just busy-loop
++        // the caller instead of respecting its normal backoff.
 +        boolean hasConsumableBufferedData = false;
 +        for (TopicPartition partition : buffered.keySet()) {
 +            if (subscriptions.isFetchable(partition)) {
@@ -299,8 +306,8 @@ index 302d54c8f4..08ab5be427 100644
 +     * This is not the same as {@code AsyncKafkaConsumer#sendPrefetches}. That method sends fetch requests before
 +     * {@code poll()} returns records, and those requests follow the rules of this class too.
 +     */
-+    protected boolean prefetchEnabled() {
-+        return false;
++    protected boolean prefetch() {
++        return true;
 +    }
 +
 +    /**
@@ -314,7 +321,7 @@ index 302d54c8f4..08ab5be427 100644
      }
  
      /**
-@@ -633,21 +664,37 @@ public abstract class AbstractFetch implements Closeable {
+@@ -633,21 +671,37 @@ public abstract class AbstractFetch implements Closeable {
       * Otherwise, its node would end up in the set of nodes with buffered data and no fetch would be requested.
       * </p>
       *
@@ -350,7 +357,7 @@ index 302d54c8f4..08ab5be427 100644
 +
 +            int nodeId = nodeOpt.get().id();
 +            FetchBuffer.BufferedState state = entry.getValue();
-+            if (!prefetchEnabled() || !state.eligible)
++            if (!prefetch() || !state.eligible)
 +                ids.add(nodeId);
 +            else if (bufferedBytes.merge(nodeId, state.bytes, Long::sum) > lastResponseBytes.getOrDefault(nodeId, 0L))
 +                ids.add(nodeId);
@@ -358,7 +365,7 @@ index 302d54c8f4..08ab5be427 100644
  
          return ids;
 diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AsyncKafkaConsumer.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AsyncKafkaConsumer.java
-index a8460b69ab..e824917f14 100644
+index a8460b69ab1..e824917f14d 100644
 --- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AsyncKafkaConsumer.java
 +++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AsyncKafkaConsumer.java
 @@ -385,6 +385,8 @@ public class AsyncKafkaConsumer<K, V> implements ConsumerDelegate<K, V> {
@@ -416,7 +423,7 @@ index a8460b69ab..e824917f14 100644
          clientTelemetryReporter.ifPresent(reporter -> closeQuietly(reporter, "async consumer telemetry reporter", firstException));
  
 diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/CompletedFetch.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/CompletedFetch.java
-index 592d853bce..8d27012ebb 100644
+index 592d853bce8..cfe3fde35af 100644
 --- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/CompletedFetch.java
 +++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/CompletedFetch.java
 @@ -27,10 +27,13 @@ import org.apache.kafka.common.errors.SerializationException;
@@ -462,7 +469,15 @@ index 592d853bce..8d27012ebb 100644
   */
  public class CompletedFetch {
  
-@@ -78,10 +91,56 @@ public class CompletedFetch {
+@@ -74,14 +87,64 @@ public class CompletedFetch {
+     private RecordBatch currentBatch;
+     private Record lastRecord;
+     private CloseableIterator<Record> records;
++    // True if the records of magic v2 batches may be read into one reused Record, see fetchRecords
++    private boolean reuseRecords;
++    // The array that compressed batches of this fetch are decompressed into, when nothing points into it any more
++    private byte[] decompressionArray;
+     private Exception cachedRecordException = null;
      private boolean corruptLastRecord = false;
      private long nextFetchOffset;
      private Optional<Integer> lastEpoch;
@@ -495,9 +510,9 @@ index 592d853bce..8d27012ebb 100644
 +    private boolean appExhausted;
 +
 +    // The buffer of the response may go back to the pool only if no object that outlives this fetch points into
-+    // it: no record, header or exception that was handed out. The records of a compressed batch are read from
-+    // the decompressed stream into new buffers. The key, value and headers of the records of an uncompressed
-+    // batch are slices of the response.
++    // it: no record, header or exception that was handed out. Records decoded by the reusing iterator keep
++    // copies of their key and value, but their headers point into the records. Records of the streaming iterator
++    // may point into the response with their key, value and headers.
 +    //
 +    // True once something that was handed out may point into the bytes of the response. Only the thread that
 +    // reads the records uses it.
@@ -519,7 +534,7 @@ index 592d853bce..8d27012ebb 100644
      CompletedFetch(Logger log,
                     ConsumerSubscriptionState subscriptions,
                     BufferSupplier decompressionBufferSupplier,
-@@ -97,17 +156,39 @@ public class CompletedFetch {
+@@ -97,17 +160,37 @@ public class CompletedFetch {
          this.metricAggregator = metricAggregator;
          this.batches = FetchResponse.recordsOrFail(partitionData).batches().iterator();
          this.nextFetchOffset = fetchOffset;
@@ -528,21 +543,19 @@ index 592d853bce..8d27012ebb 100644
          this.abortedProducerIds = new HashSet<>();
          this.abortedTransactions = abortedTransactions(partitionData);
 +
++        Records fetchedRecords = FetchResponse.recordsOrFail(partitionData);
 +        long endOffset = fetchOffset;
-+        int size = 0;
-+        boolean scanned = false;
++        boolean scanned = true;
 +        try {
-+            Records fetchedRecords = FetchResponse.recordsOrFail(partitionData);
-+            size = fetchedRecords.sizeInBytes();
 +            for (RecordBatch batch : fetchedRecords.batches())
 +                endOffset = batch.nextOffset();
-+            scanned = true;
 +        } catch (RuntimeException e) {
 +            // Invalid data must be reported to the application when it is consumed, so it is not raised here.
 +            // No prefetch is sent past data that cannot be scanned.
++            scanned = false;
 +        }
 +        this.prefetchOffset = endOffset;
-+        this.sizeInBytes = size;
++        this.sizeInBytes = fetchedRecords.sizeInBytes();
 +        this.prefetchEligible = scanned
 +                && partitionData.errorCode() == Errors.NONE.code()
 +                && endOffset > fetchOffset
@@ -561,7 +574,7 @@ index 592d853bce..8d27012ebb 100644
      }
  
      boolean isInitialized() {
-@@ -123,7 +204,20 @@ public class CompletedFetch {
+@@ -123,7 +206,20 @@ public class CompletedFetch {
      }
  
      boolean isExhausted() {
@@ -583,7 +596,7 @@ index 592d853bce..8d27012ebb 100644
      }
  
  
-@@ -143,9 +237,21 @@ public class CompletedFetch {
+@@ -143,9 +239,21 @@ public class CompletedFetch {
       */
      void drain() {
          if (!isConsumed) {
@@ -606,7 +619,7 @@ index 592d853bce..8d27012ebb 100644
              recordAggregatedMetrics(bytesRead, recordsRead);
  
              // we move the partition to the end if we received some bytes. This way, it's more likely that partitions
-@@ -155,6 +261,82 @@ public class CompletedFetch {
+@@ -155,6 +263,82 @@ public class CompletedFetch {
          }
      }
  
@@ -689,7 +702,22 @@ index 592d853bce..8d27012ebb 100644
      private void maybeEnsureValid(FetchConfig fetchConfig, RecordBatch batch) {
          if (fetchConfig.checkCrcs && batch.magic() >= RecordBatch.MAGIC_VALUE_V2) {
              try {
-@@ -184,7 +366,7 @@ public class CompletedFetch {
+@@ -179,12 +363,22 @@ public class CompletedFetch {
+ 
+     private void maybeCloseRecordStream() {
+         if (records != null) {
++            if (records instanceof DefaultRecordBatch.ReusingRecordIterator) {
++                // The records handed out keep only copies of their key and value, but their headers point into
++                // the decompression array, so it is used again only if no record had headers.
++                DefaultRecordBatch.ReusingRecordIterator iterator = (DefaultRecordBatch.ReusingRecordIterator) records;
++                if (iterator.decompressionArray() != null)
++                    decompressionArray = iterator.readHeaders() ? null : iterator.decompressionArray();
++                // Without compression, the headers point into the response itself.
++                else if (iterator.readHeaders())
++                    responseMayBeReferenced = true;
++            }
+             records.close();
+             records = null;
          }
      }
  
@@ -698,23 +726,25 @@ index 592d853bce..8d27012ebb 100644
          while (true) {
              if (records == null || !records.hasNext()) {
                  maybeCloseRecordStream();
-@@ -223,7 +405,14 @@ public class CompletedFetch {
+@@ -223,7 +417,16 @@ public class CompletedFetch {
                      }
                  }
  
 -                records = currentBatch.streamingIterator(decompressionBufferSupplier);
-+                // Only a compressed batch of the current format is known to copy its records out of the response.
-+                if (!(currentBatch instanceof DefaultRecordBatch && currentBatch.isCompressed()))
++                // For magic v2 data batches, read the records without creating any object for each record
++                if (reuseRecords && currentBatch instanceof DefaultRecordBatch && !currentBatch.isControlBatch()) {
++                    records = ((DefaultRecordBatch) currentBatch).reusingIterator(bufferSupplier, decompressionArray);
++                    // the iterator owns the array until it is closed
++                    decompressionArray = null;
++                } else {
++                    // The records of this iterator, and their headers, may point into the response.
 +                    responseMayBeReferenced = true;
-+                // The records of an uncompressed magic v2 batch are read in place, without a new Record for each one
-+                if (currentBatch instanceof DefaultRecordBatch && !currentBatch.isCompressed())
-+                    records = ((DefaultRecordBatch) currentBatch).reusingIterator();
-+                else
 +                    records = currentBatch.streamingIterator(bufferSupplier);
++                }
              } else {
                  Record record = records.next();
                  // skip any records out of range
-@@ -257,24 +446,61 @@ public class CompletedFetch {
+@@ -257,55 +460,141 @@ public class CompletedFetch {
      <K, V> List<ConsumerRecord<K, V>> fetchRecords(FetchConfig fetchConfig,
                                                     Deserializers<K, V> deserializers,
                                                     int maxRecords) {
@@ -772,7 +802,10 @@ index 592d853bce..8d27012ebb 100644
              return Collections.emptyList();
  
 -        List<ConsumerRecord<K, V>> records = new ArrayList<>();
--
++        // The reused Record gives out buffers that are valid only until the next record. Only deserializers that
++        // do not keep these buffers can use it.
++        reuseRecords = deserializers.simple();
+ 
          try {
 -            for (int i = 0; i < maxRecords; i++) {
 +            for (int i = 0; i < maxRecords && !(quiet && isConsumed); i++) {
@@ -785,7 +818,15 @@ index 592d853bce..8d27012ebb 100644
                      corruptLastRecord = false;
                  }
  
-@@ -288,24 +514,69 @@ public class CompletedFetch {
+                 if (lastRecord == null)
+                     break;
+ 
+-                Optional<Integer> leaderEpoch = maybeLeaderEpoch(currentBatch.partitionLeaderEpoch());
++                // lastEpoch is the leader epoch of the current batch, so all its records can share it
+                 TimestampType timestampType = currentBatch.timestampType();
+-                ConsumerRecord<K, V> record = parseRecord(deserializers, partition, leaderEpoch, timestampType, lastRecord);
++                ConsumerRecord<K, V> record = parseRecord(deserializers, partition, lastEpoch, timestampType, lastRecord);
+                 records.add(record);
                  recordsRead++;
                  bytesRead += lastRecord.sizeInBytes();
                  nextFetchOffset = lastRecord.offset() + 1;
@@ -857,8 +898,32 @@ index 592d853bce..8d27012ebb 100644
      /**
       * Parse the record entry, deserializing the key / value fields if necessary
       */
+@@ -344,11 +633,22 @@ public class CompletedFetch {
+                                                                                     Record record,
+                                                                                     RuntimeException e,
+                                                                                     Headers headers) {
+-        return new RecordDeserializationException(origin, partition, record.offset(), record.timestamp(), timestampType, record.key(), record.value(), headers,
++        // copies, because the buffers of a reused Record change with the next record
++        return new RecordDeserializationException(origin, partition, record.offset(), record.timestamp(), timestampType,
++                copyOf(record.key()), copyOf(record.value()), headers,
+                 "Error deserializing " + origin.name() + " for partition " + partition + " at offset " + record.offset()
+                         + ". If needed, please seek past the record to continue consumption.", e);
+     }
+ 
++    private static ByteBuffer copyOf(ByteBuffer buffer) {
++        if (buffer == null)
++            return null;
++        ByteBuffer copy = ByteBuffer.allocate(buffer.remaining());
++        copy.put(buffer.duplicate());
++        copy.flip();
++        return copy;
++    }
++
+     private Optional<Integer> maybeLeaderEpoch(int leaderEpoch) {
+         return leaderEpoch == RecordBatch.NO_PARTITION_LEADER_EPOCH ? Optional.empty() : Optional.of(leaderEpoch);
+     }
 diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Deserializers.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Deserializers.java
-index 0926c720c0..3a25c1148e 100644
+index 0926c720c0c..3c3b9b23802 100644
 --- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Deserializers.java
 +++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Deserializers.java
 @@ -21,11 +21,22 @@ import org.apache.kafka.common.KafkaException;
@@ -884,12 +949,13 @@ index 0926c720c0..3a25c1148e 100644
  import java.util.concurrent.atomic.AtomicReference;
  
  public class Deserializers<K, V> implements AutoCloseable {
-@@ -33,6 +44,20 @@ public class Deserializers<K, V> implements AutoCloseable {
+@@ -33,6 +44,21 @@ public class Deserializers<K, V> implements AutoCloseable {
      private final Plugin<Deserializer<K>> keyDeserializerPlugin;
      private final Plugin<Deserializer<V>> valueDeserializerPlugin;
  
-+    // Deserializers of this project that keep no state between calls, so several threads may use them at once. A
-+    // subclass is not in this list, because it may change that.
++    // Deserializers of this project that do not keep the buffer they are given, do not read the headers and keep
++    // no state between calls, so several threads may use them at once. A subclass is not in this list, because it
++    // may change that.
 +    private static final Set<Class<?>> SIMPLE = Set.of(
 +            ByteArrayDeserializer.class,
 +            BytesDeserializer.class,
@@ -905,12 +971,13 @@ index 0926c720c0..3a25c1148e 100644
      public Deserializers(Deserializer<K> keyDeserializer, Deserializer<V> valueDeserializer, Metrics metrics) {
          this.keyDeserializerPlugin = Plugin.wrapInstance(
                  Objects.requireNonNull(keyDeserializer, "Key deserializer provided to Deserializers should not be null"),
-@@ -65,6 +90,13 @@ public class Deserializers<K, V> implements AutoCloseable {
+@@ -65,6 +91,14 @@ public class Deserializers<K, V> implements AutoCloseable {
          this.valueDeserializerPlugin = Plugin.wrapInstance(valueDeserializer, metrics, ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG);
      }
  
 +    /**
-+     * @return true if neither deserializer keeps state between calls, so records can be decoded on several threads
++     * @return true if neither deserializer keeps the buffer it is given, reads the headers or keeps state between
++     *         calls, so records can be decoded for them into buffers that are reused, and on several threads
 +     */
 +    public boolean simple() {
 +        return SIMPLE.contains(keyDeserializer().getClass()) && SIMPLE.contains(valueDeserializer().getClass());
@@ -920,7 +987,7 @@ index 0926c720c0..3a25c1148e 100644
          return keyDeserializerPlugin.get();
      }
 diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchBuffer.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchBuffer.java
-index 8f5184f835..b360628956 100644
+index 8f5184f8356..b360628956c 100644
 --- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchBuffer.java
 +++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchBuffer.java
 @@ -26,15 +26,19 @@ import org.slf4j.Logger;
@@ -1039,7 +1106,7 @@ index 8f5184f835..b360628956 100644
              lock.unlock();
          }
 diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchCollector.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchCollector.java
-index 20f5459751..326c2da3d7 100644
+index 20f54597512..326c2da3d72 100644
 --- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchCollector.java
 +++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchCollector.java
 @@ -105,7 +105,11 @@ public class FetchCollector<K, V> {
@@ -1084,10 +1151,10 @@ index 20f5459751..326c2da3d7 100644
  
 diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchPredecoder.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchPredecoder.java
 new file mode 100644
-index 0000000000..d81318d48d
+index 00000000000..670dab57c1a
 --- /dev/null
 +++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchPredecoder.java
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,119 @@
 +/*
 + * Licensed to the Apache Software Foundation (ASF) under one or more
 + * contributor license agreements. See the NOTICE file distributed with
@@ -1153,7 +1220,11 @@ index 0000000000..d81318d48d
 +    static <K, V> FetchPredecoder<K, V> maybeCreate(FetchConfig fetchConfig, Deserializers<K, V> deserializers) {
 +        if (!deserializers.simple())
 +            return null;
-+        int threads = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
++        // Measurement switch: the number of decoder threads. With 0 the application thread decodes the records.
++        int threads = Integer.getInteger("c3x.decoderThreads",
++                Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2)));
++        if (threads <= 0)
++            return null;
 +        return new FetchPredecoder<>(fetchConfig, deserializers, threads);
 +    }
 +
@@ -1204,7 +1275,7 @@ index 0000000000..d81318d48d
 +    }
 +}
 diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchRequestManager.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchRequestManager.java
-index 3018a7c7ed..9800e5a80c 100644
+index 3018a7c7ed2..3c699103a17 100644
 --- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchRequestManager.java
 +++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/FetchRequestManager.java
 @@ -62,6 +62,11 @@ public class FetchRequestManager extends AbstractFetch implements RequestManager
@@ -1219,33 +1290,25 @@ index 3018a7c7ed..9800e5a80c 100644
      @Override
      protected boolean isUnavailable(Node node) {
          return networkClientDelegate.isUnavailable(node);
-@@ -72,6 +77,11 @@ public class FetchRequestManager extends AbstractFetch implements RequestManager
-         networkClientDelegate.maybeThrowAuthFailure(node);
+diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Fetcher.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Fetcher.java
+index dd3bf5d28f6..76a05ef5e36 100644
+--- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Fetcher.java
++++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/Fetcher.java
+@@ -93,6 +93,12 @@ public class Fetcher<K, V> extends AbstractFetch {
+         client.maybeThrowAuthFailure(node);
      }
  
++    // The classic consumer keeps its rule: no fetch to a node while one of its partitions has buffered data.
 +    @Override
-+    protected boolean prefetchEnabled() {
-+        return true;
++    protected boolean prefetch() {
++        return false;
 +    }
 +
-     /**
-      * {@inheritDoc}
-      *
-@@ -163,9 +173,9 @@ public class FetchRequestManager extends AbstractFetch implements RequestManager
- 
-             if (fetchRequests.isEmpty()) {
-                 if (result.canWakeBufferIfNoFetchRequestsToSend()) {
--                    // If there's nothing to fetch because every fetchable partition already has buffered data,
--                    // wake up the FetchBuffer so it doesn't needlessly wait for a wakeup that won't come until
--                    // the data in the fetch buffer is consumed.
-+                    // If no request can be sent while a fetchable partition has buffered data, wake up the
-+                    // FetchBuffer so it doesn't needlessly wait for a wakeup that won't come until the data in
-+                    // the fetch buffer is consumed.
-                     fetchBuffer.wakeup();
-                 }
-                 pendingFetchRequestFuture.complete(null);
+     public void clearBufferedDataForUnassignedPartitions(Collection<TopicPartition> assignedPartitions) {
+         fetchBuffer.retainAll(new HashSet<>(assignedPartitions));
+     }
 diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/NetworkClientDelegate.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/NetworkClientDelegate.java
-index 730d186fe7..a83f3cdc01 100644
+index 730d186fe7e..a83f3cdc01e 100644
 --- a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/NetworkClientDelegate.java
 +++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/NetworkClientDelegate.java
 @@ -20,6 +20,7 @@ import org.apache.kafka.clients.ApiVersions;
@@ -1380,7 +1443,7 @@ index 730d186fe7..a83f3cdc01 100644
      }
 diff --git a/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ReceiveBufferPool.java b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ReceiveBufferPool.java
 new file mode 100644
-index 0000000000..049e4ae853
+index 00000000000..049e4ae8537
 --- /dev/null
 +++ b/clients/src/main/java/org/apache/kafka/clients/consumer/internals/ReceiveBufferPool.java
 @@ -0,0 +1,233 @@
@@ -1617,8 +1680,55 @@ index 0000000000..049e4ae853
 +        }
 +    }
 +}
+diff --git a/clients/src/main/java/org/apache/kafka/common/header/internals/RecordHeaders.java b/clients/src/main/java/org/apache/kafka/common/header/internals/RecordHeaders.java
+index 211c034e86f..a9bf5ea800e 100644
+--- a/clients/src/main/java/org/apache/kafka/common/header/internals/RecordHeaders.java
++++ b/clients/src/main/java/org/apache/kafka/common/header/internals/RecordHeaders.java
+@@ -28,7 +28,10 @@ import java.util.Objects;
+ 
+ public class RecordHeaders implements Headers {
+ 
+-    private final List<Header> headers;
++    private static final List<Header> NO_HEADERS = List.of();
++
++    // NO_HEADERS until the first header is added, because most records have no headers
++    private List<Header> headers;
+     private volatile boolean isReadOnly;
+ 
+     public RecordHeaders() {
+@@ -36,8 +39,10 @@ public class RecordHeaders implements Headers {
+     }
+ 
+     public RecordHeaders(Header[] headers) {
+-        this.headers = new ArrayList<>();
+-        if (headers != null) {
++        if (headers == null || headers.length == 0) {
++            this.headers = NO_HEADERS;
++        } else {
++            this.headers = new ArrayList<>(headers.length);
+             for (Header header : headers) {
+                 Objects.requireNonNull(header, "Header cannot be null.");
+                 this.headers.add(header);
+@@ -48,7 +53,7 @@ public class RecordHeaders implements Headers {
+     public RecordHeaders(Iterable<Header> headers) {
+         //Use efficient copy constructor if possible, fallback to iteration otherwise
+         if (headers == null) {
+-            this.headers = new ArrayList<>();
++            this.headers = NO_HEADERS;
+         } else if (headers instanceof RecordHeaders) {
+             this.headers = new ArrayList<>(((RecordHeaders) headers).headers);
+         } else {
+@@ -64,6 +69,8 @@ public class RecordHeaders implements Headers {
+     public Headers add(Header header) throws IllegalStateException {
+         Objects.requireNonNull(header, "Header cannot be null.");
+         canWrite();
++        if (headers == NO_HEADERS)
++            headers = new ArrayList<>();
+         headers.add(header);
+         return this;
+     }
 diff --git a/clients/src/main/java/org/apache/kafka/common/record/internal/DefaultRecord.java b/clients/src/main/java/org/apache/kafka/common/record/internal/DefaultRecord.java
-index 3b7ff69212..726e602fb3 100644
+index 3b7ff692123..726e602fb3f 100644
 --- a/clients/src/main/java/org/apache/kafka/common/record/internal/DefaultRecord.java
 +++ b/clients/src/main/java/org/apache/kafka/common/record/internal/DefaultRecord.java
 @@ -485,7 +485,7 @@ public class DefaultRecord implements Record {
@@ -1631,62 +1741,133 @@ index 3b7ff69212..726e602fb3 100644
          for (int i = 0; i < numHeaders; i++) {
              int headerKeySize = ByteUtils.readVarint(buffer);
 diff --git a/clients/src/main/java/org/apache/kafka/common/record/internal/DefaultRecordBatch.java b/clients/src/main/java/org/apache/kafka/common/record/internal/DefaultRecordBatch.java
-index b43a2f9700..6774e0240f 100644
+index b43a2f9700d..5d3f4dfa9f7 100644
 --- a/clients/src/main/java/org/apache/kafka/common/record/internal/DefaultRecordBatch.java
 +++ b/clients/src/main/java/org/apache/kafka/common/record/internal/DefaultRecordBatch.java
-@@ -353,6 +353,41 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
+@@ -32,6 +32,7 @@ import java.io.IOException;
+ import java.io.InputStream;
+ import java.nio.BufferUnderflowException;
+ import java.nio.ByteBuffer;
++import java.util.Arrays;
+ import java.util.Collections;
+ import java.util.Iterator;
+ import java.util.NoSuchElementException;
+@@ -353,6 +354,47 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
              return uncompressedIterator();
      }
  
 +    /**
-+     * Returns an iterator over the records of this batch that does not create a new {@link Record} for each record.
-+     * {@code next()} always returns the same object, updated to describe the next record, so a caller must not use
-+     * a record after the next call to {@code next()}. The buffers returned by {@link Record#key()},
-+     * {@link Record#value()} and {@link Record#headers()} stay valid after that call.
++     * Returns an iterator over the records of this batch that does not create any object for each record.
++     * {@code next()} always returns the same {@link Record}, updated to describe the next record. The buffers
++     * returned by {@link Record#key()} and {@link Record#value()} are also reused: they are valid only until the
++     * next call to {@code next()} or {@code close()}, so a caller that keeps them must copy them. The headers
++     * returned by {@link Record#headers()} point into the bytes of the batch, or into the decompression array.
 +     *
-+     * <p>Only an uncompressed batch can be read this way, because its records are read in place.
++     * <p>A compressed batch is decompressed in full when this method is called, into {@code decompressionArray}
++     * if it is large enough. See {@link ReusingRecordIterator#decompressionArray()} for how to use it again.
 +     *
-+     * @throws IllegalStateException if this batch is compressed
++     * @param decompressionArray an array that nothing points into any more, or null to allocate a new one
 +     */
-+    public CloseableIterator<Record> reusingIterator() {
-+        if (isCompressed())
-+            throw new IllegalStateException("Cannot read the records of a compressed batch in place");
-+        final ByteBuffer buffer = this.buffer.duplicate();
-+        buffer.position(RECORDS_OFFSET);
-+        final ReusableRecord record = new ReusableRecord(buffer);
-+        return new RecordIterator() {
-+            @Override
-+            protected Record readNext(long baseOffset, long baseTimestamp, int baseSequence, Long logAppendTime) {
-+                try {
-+                    record.readFrom(baseOffset, baseTimestamp, baseSequence, logAppendTime);
-+                    return record;
-+                } catch (BufferUnderflowException e) {
-+                    throw new InvalidRecordException("Incorrect declared batch size, premature EOF reached");
-+                }
++    public ReusingRecordIterator reusingIterator(BufferSupplier bufferSupplier, byte[] decompressionArray) {
++        final ByteBuffer records;
++        if (isCompressed()) {
++            records = decompressedRecords(bufferSupplier, decompressionArray);
++        } else {
++            records = this.buffer.duplicate();
++            records.position(RECORDS_OFFSET);
++        }
++        return new ReusingRecordIterator(records, isCompressed() ? records.array() : null);
++    }
++
++    private ByteBuffer decompressedRecords(BufferSupplier bufferSupplier, byte[] decompressionArray) {
++        byte[] out = decompressionArray != null ? decompressionArray : new byte[Math.max(1024, 4 * sizeInBytes())];
++        int size = 0;
++        try (InputStream in = recordInputStream(bufferSupplier)) {
++            while (true) {
++                if (size == out.length)
++                    out = Arrays.copyOf(out, 2 * out.length);
++                int read = in.read(out, size, out.length - size);
++                if (read < 0)
++                    break;
++                size += read;
 +            }
-+            @Override
-+            protected boolean ensureNoneRemaining() {
-+                return !buffer.hasRemaining();
-+            }
-+            @Override
-+            public void close() {}
-+        };
++        } catch (IOException e) {
++            throw new KafkaException("Failed to decompress record stream", e);
++        }
++        return ByteBuffer.wrap(out, 0, size);
 +    }
 +
      @Override
      public void setLastOffset(long offset) {
          buffer.putLong(BASE_OFFSET_OFFSET, offset - lastOffsetDelta());
-@@ -610,6 +645,174 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
+@@ -610,6 +652,233 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
  
      }
  
 +    /**
++     * The iterator returned by {@link #reusingIterator(BufferSupplier, byte[])}.
++     */
++    public final class ReusingRecordIterator extends RecordIterator {
++        private final ByteBuffer buffer;
++        private final byte[] decompressionArray;
++        private final ReusableRecord record;
++        private boolean readHeaders;
++
++        private ReusingRecordIterator(ByteBuffer buffer, byte[] decompressionArray) {
++            super();
++            this.buffer = buffer;
++            this.decompressionArray = decompressionArray;
++            this.record = new ReusableRecord(buffer);
++        }
++
++        /**
++         * The array the batch was decompressed into, or null if the batch is not compressed. After the caller has
++         * read all records it needs and copied every key and value it keeps, it may pass the array to the next
++         * call of {@link #reusingIterator(BufferSupplier, byte[])}, unless {@link #readHeaders()} is true.
++         */
++        public byte[] decompressionArray() {
++            return decompressionArray;
++        }
++
++        /**
++         * True if a record read so far has headers. Headers point into the records, so the decompression array
++         * must not be used again once a record with headers was read from it.
++         */
++        public boolean readHeaders() {
++            return readHeaders;
++        }
++
++        @Override
++        protected Record readNext(long baseOffset, long baseTimestamp, int baseSequence, Long logAppendTime) {
++            try {
++                record.readFrom(baseOffset, baseTimestamp, baseSequence, logAppendTime);
++                if (record.headers().length > 0)
++                    readHeaders = true;
++                return record;
++            } catch (BufferUnderflowException e) {
++                throw new InvalidRecordException("Incorrect declared batch size, premature EOF reached");
++            }
++        }
++
++        @Override
++        protected boolean ensureNoneRemaining() {
++            return !buffer.hasRemaining();
++        }
++
++        @Override
++        public void close() {}
++    }
++
++    /**
 +     * A record that is read from a buffer of uncompressed records without copying the key, the value or the
 +     * headers. It follows the record format that {@link DefaultRecord#readFrom(ByteBuffer, long, long, int, Long)}
-+     * reads, and does the same checks.
++     * reads, and does the same checks. {@link #key()} and {@link #value()} return two views of the buffer that
++     * are reused for every record.
 +     */
 +    private static final class ReusableRecord implements Record {
 +        private final ByteBuffer buffer;
++        private final ByteBuffer keyView;
++        private final ByteBuffer valueView;
 +        private int sizeInBytes;
 +        private long offset;
 +        private long timestamp;
@@ -1699,6 +1880,8 @@ index b43a2f9700..6774e0240f 100644
 +
 +        ReusableRecord(ByteBuffer buffer) {
 +            this.buffer = buffer;
++            this.keyView = buffer.duplicate();
++            this.valueView = buffer.duplicate();
 +        }
 +
 +        /**
@@ -1759,13 +1942,13 @@ index b43a2f9700..6774e0240f 100644
 +            return position;
 +        }
 +
-+        private ByteBuffer slice(int position, int size) {
++        private static ByteBuffer view(ByteBuffer view, int position, int size) {
 +            if (size < 0)
 +                return null;
-+            ByteBuffer slice = buffer.duplicate();
-+            slice.limit(position + size);
-+            slice.position(position);
-+            return slice.slice();
++            view.clear();
++            view.position(position);
++            view.limit(position + size);
++            return view;
 +        }
 +
 +        @Override
@@ -1803,7 +1986,7 @@ index b43a2f9700..6774e0240f 100644
 +
 +        @Override
 +        public ByteBuffer key() {
-+            return slice(keyPosition, keySize);
++            return view(keyView, keyPosition, keySize);
 +        }
 +
 +        @Override
@@ -1818,7 +2001,7 @@ index b43a2f9700..6774e0240f 100644
 +
 +        @Override
 +        public ByteBuffer value() {
-+            return slice(valuePosition, valueSize);
++            return view(valueView, valuePosition, valueSize);
 +        }
 +
 +        @Override
