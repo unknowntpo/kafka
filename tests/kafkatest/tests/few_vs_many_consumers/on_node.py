@@ -62,6 +62,8 @@ def build(spec):
         raise SystemExit("expected one jar of the clients, found %s" % jars)
     libs = sorted(j for j in glob.glob(home + "/core/build/dependant-libs-*/*.jar")
                   if not os.path.basename(j).startswith("kafka"))
+    # Without it the warnings and errors of the consumers are lost.
+    libs += glob.glob(home + "/tools/build/dependant-libs-*/log4j-slf4j-impl-*.jar")
     patches = {v: d["patch"] and os.path.join(spec["patches"], d["patch"]) for v, d in spec["versions"].items()}
     union = sorted(set().union(*[changed_files(p) for p in patches.values() if p]))
     result = {}
