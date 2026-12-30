@@ -74,6 +74,10 @@ def build(spec):
                 shutil.copy("%s/%s" % (home, f), "%s/%s" % (source, f))
         if patch:
             subprocess.run(["git", "apply", patch], cwd=source, check=True, stdout=sys.stderr)
+            # Inside of a repository git skips files without an error.
+            same = [f for f in changed_files(patch) if read("%s/%s" % (home, f)) == read("%s/%s" % (source, f))]
+            if same:
+                raise SystemExit("%s was not applied to %s" % (patch, same))
         files = [f for f in union if os.path.exists("%s/%s" % (source, f))]
         # Files that this version does not have, because another one adds them, are not compiled.
         subprocess.run(["javac", "-proc:none", "-nowarn", "--release", "11", "-g", "-cp", ":".join(jars + libs), "-d", classes]
