@@ -193,6 +193,7 @@ public class FetchBuffer implements AutoCloseable {
 
     /**
      * Puts fetches that were taken out of the buffer back in front of it, in the given order.
+     * They are not new data, so this does not wake up {@link #awaitWakeup(Timer)}. It keeps an earlier wakeup.
      */
     void putBack(Collection<CompletedFetch> takenFetches) {
         if (takenFetches.isEmpty())
@@ -204,8 +205,6 @@ public class FetchBuffer implements AutoCloseable {
             completedFetches.clear();
             completedFetches.addAll(takenFetches);
             completedFetches.addAll(laterFetches);
-            wokenup.set(true);
-            blockingCondition.signalAll();
         } finally {
             lock.unlock();
         }
