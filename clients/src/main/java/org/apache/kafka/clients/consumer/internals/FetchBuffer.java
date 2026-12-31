@@ -161,13 +161,16 @@ public class FetchBuffer implements AutoCloseable {
      * application thread.
      */
     void dropDataIfAsked(ConsumerSubscriptionState subscriptions) {
-        Map<Integer, Set<TopicPartition>> asked = waitingForRoom;
-        if (asked == null)
+        if (waitingForRoom == null)
             return;
         Set<CompletedFetch> toDrop;
         DroppableData droppable;
         try {
             lock.lock();
+            // Read with the lock. The network thread may have replaced the request until now.
+            Map<Integer, Set<TopicPartition>> asked = waitingForRoom;
+            if (asked == null)
+                return;
             droppable = droppableData(subscriptions);
             toDrop = droppable.choose(asked, limit);
             waitingForRoom = null;
