@@ -47,12 +47,16 @@ import org.apache.kafka.test.TestUtils;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -64,6 +68,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntFunction;
 import java.util.stream.Collectors;
@@ -557,6 +562,72 @@ public class FetchPredecoderTest {
         return assertThrows(ExecutionException.class, () -> call.get(WAIT_FOR_CALL_MS, TimeUnit.MILLISECONDS)).getCause();
     }
 
+    /**
+     * The application does not read. All decoder threads together decode no more than the limit, and then they wait.
+     * The application thread can still decode a fetch itself, and it gets every record in the end.
+     */
+    @Test
+    public void testDecodersStopAtTheLimitOfDecodedBytes() throws Exception {
+        long limit = 8 * 1024 * 1024;
+        LargeValues largeValues = new LargeValues();
+        FetchPredecoder<byte[], byte[]> predecoder = new FetchPredecoder<>(CONFIG, largeValues.deserializers, 2);
+        try {
+            List<CompletedFetch> fetches = new ArrayList<>();
+            for (int i = 0; i < 20; i++) {
+                CompletedFetch fetch = newFetch(offset -> new byte[LargeValues.VALUE_BYTES], 1, Compression.lz4().build());
+                fetches.add(fetch);
+                predecoder.submit(fetch);
+            }
+            TestUtils.waitForCondition(() -> largeValues.decodedBytes.get() > limit
+                            || predecoder.queuedDecodes() > 0 && largeValues.allDecodersWait(2), WAIT_MS,
+                    "the decoders should stop at the limit");
+            assertTrue(largeValues.decodedBytes.get() <= limit, largeValues.decodedBytes.get() + " bytes were decoded");
+
+            // the last fetch is not decoded yet, and the first ones are not read, so the decoders still have no room
+            Collections.reverse(fetches);
+            for (CompletedFetch fetch : fetches)
+                assertEquals(List.of(0L, 1L, 2L, 3L, 4L), readAll(fetch, largeValues.deserializers));
+        } finally {
+            predecoder.close();
+            largeValues.deserializers.close();
+        }
+    }
+
+    /** The application keeps the first page of a fetch. The other records can still be collected. */
+    @ParameterizedTest
+    @ValueSource(ints = {5, 500})
+    public void testAPageThatTheApplicationKeepsDoesNotKeepTheOtherRecords(int maxPollRecords) throws Exception {
+        FetchConfig config = configWithMaxPollRecords(maxPollRecords);
+        CompletedFetch fetch = newFetch(i -> ("value-" + i).getBytes(), 2, Compression.lz4().build());
+        join(start(() -> fetch.predecode(config, bytes, BufferSupplier.create())));
+
+        List<ConsumerRecord<byte[], byte[]>> firstPage = fetch.fetchRecords(config, bytes, 5);
+        WeakReference<ConsumerRecord<byte[], byte[]>> laterRecord =
+                new WeakReference<>(fetch.fetchRecords(config, bytes, 5).get(0));
+        fetch.drain();
+
+        TestUtils.waitForCondition(() -> {
+            System.gc();
+            return laterRecord.get() == null;
+        }, WAIT_MS, "a record of the second page should be collected");
+        assertEquals(List.of(0L, 1L, 2L, 3L, 4L), offsets(firstPage));
+    }
+
+    private static <K, V> List<Long> readAll(CompletedFetch fetch, Deserializers<K, V> deserializers) throws InterruptedException {
+        List<Long> offsets = new ArrayList<>();
+        TestUtils.waitForCondition(() -> {
+            offsets.addAll(offsets(fetch.fetchRecords(CONFIG, deserializers, 100)));
+            return fetch.isExhausted();
+        }, WAIT_MS, "the fetch should be read to its end");
+        fetch.drain();
+        return offsets;
+    }
+
+    private static FetchConfig configWithMaxPollRecords(int maxPollRecords) {
+        return new FetchConfig(CONFIG.minBytes, CONFIG.maxBytes, CONFIG.maxWaitMs, CONFIG.fetchSize, maxPollRecords,
+                CONFIG.checkCrcs, CONFIG.clientRackId, CONFIG.isolationLevel);
+    }
+
     private static ConsumerSubscriptionState assignedAtOffsetZero() {
         ConsumerSubscriptionState subscriptions = new ConsumerSubscriptionState(new LogContext(), AutoOffsetResetStrategy.NONE);
         subscriptions.assignFromUser(Set.of(TP));
@@ -758,6 +829,26 @@ public class FetchPredecoderTest {
             unblock();
             predecoder.close();
             deserializers.close();
+        }
+    }
+
+    /** Deserializers for large values. They count the bytes and remember the decoder threads. */
+    private static final class LargeValues {
+        static final int VALUE_BYTES = 256 * 1024;
+        final AtomicLong decodedBytes = new AtomicLong();
+        final Set<Thread> decoders = ConcurrentHashMap.newKeySet();
+        final Deserializers<byte[], byte[]> deserializers =
+                new Deserializers<>(new ByteArrayDeserializer(), this::deserialize, null);
+
+        private byte[] deserialize(String topic, byte[] data) {
+            decodedBytes.addAndGet(data.length);
+            if (Thread.currentThread().getName().startsWith("consumer-fetch-decoder-"))
+                decoders.add(Thread.currentThread());
+            return data;
+        }
+
+        boolean allDecodersWait(int threads) {
+            return decoders.size() == threads && decoders.stream().allMatch(t -> t.getState() == Thread.State.WAITING);
         }
     }
 
