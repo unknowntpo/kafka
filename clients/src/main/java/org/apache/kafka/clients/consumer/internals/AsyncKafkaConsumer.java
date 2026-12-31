@@ -1655,6 +1655,9 @@ public class AsyncKafkaConsumer<K, V> implements ConsumerDelegate<K, V> {
 
         // We are already closing with a timeout, don't allow wake-ups from here on.
         wakeupTrigger.disableWakeups();
+        // No records are returned any more. Stop the decoder threads first, so that nothing below waits for them.
+        if (fetchPredecoder != null)
+            fetchPredecoder.stop();
 
         final Timer closeTimer = createTimerForCloseRequests(timeout);
         clientTelemetryReporter.ifPresent(ClientTelemetryReporter::initiateClose);
@@ -1687,7 +1690,7 @@ public class AsyncKafkaConsumer<K, V> implements ConsumerDelegate<K, V> {
         closeQuietly(fetchMetricsManager, "consumer fetch metrics", firstException);
         closeQuietly(rebalanceCallbackMetricsManager, "consumer rebalance callback metrics");
         closeQuietly(metrics, "consumer metrics", firstException);
-        // after the network thread, which drains the buffered fetches and so waits for running decodes
+        // after the network thread, which drains the buffered fetches
         closeQuietly(fetchPredecoder, "consumer fetch decoder", firstException);
         closeQuietly(deserializers, "consumer deserializers", firstException);
         clientTelemetryReporter.ifPresent(reporter -> closeQuietly(reporter, "async consumer telemetry reporter", firstException));

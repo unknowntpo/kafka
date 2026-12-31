@@ -112,14 +112,14 @@ public class FetchCollector<K, V> {
                     }
 
                     if (!completedFetch.isInitialized()) {
+                        CompletedFetch initialized;
                         try {
-                            CompletedFetch initialized = initialize(completedFetch);
+                            initialized = initialize(completedFetch);
                             // A response that is thrown away leaves a gap, so data fetched after it is stale too
                             if (initialized == null) {
                                 fetchBuffer.invalidatePrefetch(completedFetch.partition);
                                 completedFetch.drain();
                             }
-                            fetchBuffer.setNextInLineFetch(initialized);
                         } catch (Exception e) {
                             // Remove a completedFetch upon a parse with exception if (1) it contains no completedFetch, and
                             // (2) there are no fetched completedFetch with actual content preceding this exception.
@@ -133,10 +133,18 @@ public class FetchCollector<K, V> {
 
                             throw e;
                         }
-                    } else {
-                        fetchBuffer.setNextInLineFetch(completedFetch);
+                        if (initialized == null) {
+                            fetchBuffer.setNextInLineFetch(null);
+                            fetchBuffer.poll();
+                            continue;
+                        }
                     }
 
+                    // The buffer is woken up when the decode is done, so the caller can wait for it there.
+                    if (startsAtPosition(completedFetch) && !completedFetch.takeOwnershipOrNotify(fetchBuffer::wakeup))
+                        break;
+
+                    fetchBuffer.setNextInLineFetch(completedFetch);
                     fetchBuffer.poll();
                 } else if (subscriptions.isPaused(nextInLineFetch.partition)) {
                     // when the partition is paused we add the records back to the completedFetches queue instead of draining
@@ -160,6 +168,15 @@ public class FetchCollector<K, V> {
         }
 
         return fetch;
+    }
+
+    // A fetch that does not start at the position is thrown away, whether it is decoded or not.
+    private boolean startsAtPosition(final CompletedFetch completedFetch) {
+        final TopicPartition tp = completedFetch.partition;
+        if (!subscriptions.isFetchable(tp))
+            return false;
+        ConsumerSubscriptionState.FetchPosition position = subscriptions.positionOrNull(tp);
+        return position != null && position.offset == completedFetch.nextFetchOffset();
     }
 
     // An error response has no records to keep, so it is handled while the partition is paused.

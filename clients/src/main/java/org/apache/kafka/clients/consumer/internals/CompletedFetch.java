@@ -55,7 +55,6 @@ import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.locks.LockSupport;
 
 /**
  * {@link CompletedFetch} represents a {@link RecordBatch batch} of {@link Record records} that was returned from the
@@ -102,14 +101,18 @@ public class CompletedFetch {
     private boolean metricsRecorded = false;
 
     // The owner of the decode state: nobody yet (IDLE), a decoder thread (DECODING), the application thread
-    // after a decoder has finished (DONE), or the application thread (APP).
+    // after a decoder has finished (DONE), the application thread (APP), or a decoder thread that must clean up,
+    // because this fetch was drained while it was decoded (DROPPED).
     private static final int IDLE = 0;
     private static final int DECODING = 1;
     private static final int DONE = 2;
     private static final int APP = 3;
+    private static final int DROPPED = 4;
     private final AtomicInteger owner = new AtomicInteger(IDLE);
     // Removes this fetch from the queue of the decoder threads. Null if it was never queued.
     private volatile Runnable queuedDecodeCancellation;
+    // Called when a running decode is done. Null if nobody waits for it.
+    private volatile Runnable decodeDoneListener;
     // Records decoded by a decoder thread and not yet handed out. Null when there are none.
     private List<ConsumerRecord<?, ?>> predecoded;
     // predecodedBytes[i] is the value of bytesRead after the decoder decoded predecoded.get(i)
@@ -243,17 +246,22 @@ public class CompletedFetch {
      * are closed. This is somewhat analogous to {@link Closeable#close() closing}, though no error will result if a
      * caller invokes {@link #fetchRecords(FetchConfig, Deserializers, int)}; an empty {@link List list} will be
      * returned instead.
+     *
+     * <p>If a decoder thread is decoding this fetch, this does not wait for it. The decoder stops at the next record
+     * and then closes the resources, so the response does not go back to the pool while the decoder reads it.
      */
     void drain() {
         if (!isConsumed) {
             // Set first, so that a running decode stops at the next record.
             this.isConsumed = true;
-            // Wait for a running decode. The response must not go back to the pool while a decoder reads it.
-            takeOwnership();
-            maybeCloseRecordStream();
-            cachedRecordException = null;
-            deferredException = null;
-            releaseResponse();
+            while (!takeOwnership()) {
+                if (owner.compareAndSet(DECODING, DROPPED)) {
+                    // no record of a fetch that is still being decoded was handed out
+                    recordAggregatedMetrics(0, 0);
+                    return;
+                }
+            }
+            closeDecodeState();
             if (predecoded != null) {
                 // Count only the records that were handed out, as if the application thread had decoded them.
                 recordsRead = predecodedPos;
@@ -270,27 +278,45 @@ public class CompletedFetch {
         }
     }
 
+    // Called by the owner of the decode state.
+    private void closeDecodeState() {
+        try {
+            maybeCloseRecordStream();
+        } finally {
+            cachedRecordException = null;
+            deferredException = null;
+            releaseResponse();
+        }
+    }
+
     /**
-     * Makes the calling thread the owner of the decode state. If a decoder thread is decoding this fetch, this
-     * waits until it is done. Called by the application thread, and by the thread that drains this fetch.
+     * Makes the calling thread the owner of the decode state, unless a decoder thread is using it. This never waits.
+     *
+     * @return false if a decoder thread is decoding this fetch, or cleans it up because it was drained
      */
-    private void takeOwnership() {
-        if (owner.get() == IDLE && owner.compareAndSet(IDLE, APP)) {
+    private boolean takeOwnership() {
+        if (owner.compareAndSet(IDLE, APP)) {
             Runnable cancellation = queuedDecodeCancellation;
             if (cancellation != null)
                 cancellation.run();
-            return;
+            return true;
         }
-        if (owner.get() != DECODING)
-            return;
-        // An interrupt would make parkNanos return at once, so it is cleared while waiting and set again after.
-        boolean interrupted = Thread.interrupted();
-        while (owner.get() == DECODING) {
-            LockSupport.parkNanos(this, 100_000L);
-            interrupted |= Thread.interrupted();
-        }
-        if (interrupted)
-            Thread.currentThread().interrupt();
+        int current = owner.get();
+        return current == DONE || current == APP;
+    }
+
+    /**
+     * Makes the calling thread the owner of the decode state, unless a decoder thread is decoding this fetch.
+     *
+     * @param onDecodeDone called on the decoder thread when the decode is done, if this returns false. It may also be
+     *                     called if this returns true.
+     */
+    boolean takeOwnershipOrNotify(Runnable onDecodeDone) {
+        if (takeOwnership())
+            return true;
+        decodeDoneListener = onDecodeDone;
+        // The decode may have ended before the listener was set.
+        return takeOwnership();
     }
 
     /**
@@ -308,14 +334,15 @@ public class CompletedFetch {
     /**
      * Decodes all records of this fetch on the calling decoder thread, unless another thread has already started
      * on it. An error is not raised here. It is kept, and the application thread raises it when it reaches that
-     * record, as if it had decoded the records itself. The decode stops early when this fetch is drained.
+     * record, as if it had decoded the records itself. The decode stops early when this fetch is drained or the
+     * decoder thread is interrupted. After an interrupt the application thread decodes the remaining records.
      *
      * @param bufferSupplier the decompression buffers to use; several decoder threads may use it at once
      */
     <K, V> void predecode(FetchConfig fetchConfig, Deserializers<K, V> deserializers, BufferSupplier bufferSupplier) {
+        List<ConsumerRecord<K, V>> decoded = new ArrayList<>();
         if (!owner.compareAndSet(IDLE, DECODING))
             return;
-        List<ConsumerRecord<K, V>> decoded = new ArrayList<>();
         try {
             decode(fetchConfig, deserializers, bufferSupplier, Integer.MAX_VALUE, true, decoded);
         } finally {
@@ -325,7 +352,15 @@ public class CompletedFetch {
                 predecoded = list;
             }
             // hands the decode state to the application thread
-            owner.set(DONE);
+            if (owner.compareAndSet(DECODING, DONE)) {
+                Runnable listener = decodeDoneListener;
+                if (listener != null)
+                    listener.run();
+            } else {
+                predecoded = null;
+                predecodedBytes = null;
+                closeDecodeState();
+            }
         }
     }
 
@@ -478,12 +513,14 @@ public class CompletedFetch {
      * @param fetchConfig {@link FetchConfig Configuration} to use
      * @param deserializers {@link Deserializer}s to use to convert the raw bytes to the expected key and value types
      * @param maxRecords The number of records to return; the number returned may be {@code 0 <= maxRecords}
-     * @return {@link ConsumerRecord Consumer records}
+     * @return {@link ConsumerRecord Consumer records}, empty while a decoder thread is decoding this fetch, see
+     *         {@link #takeOwnershipOrNotify(Runnable)}
      */
     <K, V> List<ConsumerRecord<K, V>> fetchRecords(FetchConfig fetchConfig,
                                                    Deserializers<K, V> deserializers,
                                                    int maxRecords) {
-        takeOwnership();
+        if (!takeOwnership())
+            return Collections.emptyList();
         if (predecoded != null && !isConsumed) {
             if (maxRecords <= 0)
                 return Collections.emptyList();
@@ -517,8 +554,8 @@ public class CompletedFetch {
      * Decodes up to {@code maxRecords} records into {@code records}.
      *
      * @param bufferSupplier the decompression buffers to use
-     * @param quiet true on a decoder thread: the decode stops when this fetch is drained, and an error is kept
-     *              for the application thread instead of raised
+     * @param quiet true on a decoder thread: the decode stops when this fetch is drained or the thread is interrupted,
+     *              and an error is kept for the application thread instead of raised
      */
     private <K, V> List<ConsumerRecord<K, V>> decode(FetchConfig fetchConfig,
                                                      Deserializers<K, V> deserializers,
@@ -536,7 +573,7 @@ public class CompletedFetch {
         reuseRecords = deserializers.simple();
 
         try {
-            for (int i = 0; i < maxRecords && !(quiet && isConsumed); i++) {
+            for (int i = 0; i < maxRecords && !(quiet && mustStopDecoding()); i++) {
                 // Only move to next record if there was no exception in the last fetch. Otherwise, we should
                 // use the last record to do deserialization again.
                 if (cachedRecordException == null) {
@@ -580,6 +617,11 @@ public class CompletedFetch {
                 responseMayBeReferenced = true;
         }
         return records;
+    }
+
+    // Called on a decoder thread.
+    private boolean mustStopDecoding() {
+        return isConsumed || Thread.currentThread().isInterrupted();
     }
 
     /**

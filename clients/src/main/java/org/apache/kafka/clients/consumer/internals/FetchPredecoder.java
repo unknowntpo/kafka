@@ -88,6 +88,14 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
             executor.remove(decode);
     }
 
+    /**
+     * Asks the decoder threads to stop, without waiting for them. A running decode stops at the next record, and no
+     * other decode starts. The application thread can decode the records that are left.
+     */
+    void stop() {
+        executor.shutdownNow();
+    }
+
     // Visible for testing
     int queuedDecodes() {
         return executor.getQueue().size();
@@ -95,7 +103,7 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
 
     @Override
     public void close() {
-        executor.shutdownNow();
+        stop();
         try {
             executor.awaitTermination(1, TimeUnit.SECONDS);
         } catch (InterruptedException e) {

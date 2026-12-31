@@ -121,11 +121,11 @@ public class FetchPredecoderTest {
     }
 
     /**
-     * drain() waits for a running decode, and only then gives its part of the response back. Otherwise the array
-     * could hold the next response while the decoder still reads it.
+     * drain() does not wait for a running decode. The decoder gives the part of the response back when it has stopped.
+     * Otherwise the array could hold the next response while the decoder still reads it.
      */
     @Test
-    public void testDrainWaitsForRunningDecodeBeforeReleasingTheResponse() throws Exception {
+    public void testDrainLeavesTheReleaseOfTheResponseToTheRunningDecode() throws Exception {
         ByteBuffer response = pool.tryAllocate(SIZE);
         writeBatches(response, Compression.lz4().build(), 2, i -> ("value-" + i).getBytes());
         ReceiveBufferPool.Lease lease = spy(new ReceiveBufferPool.Lease(pool));
@@ -134,18 +134,14 @@ public class FetchPredecoderTest {
 
         Thread decoder = start(() -> fetch.predecode(CONFIG, bytes, supplier));
         assertTrue(supplier.entered.await(WAIT_MS, TimeUnit.MILLISECONDS));
-        Thread drainer = start(fetch::drain);
-        TestUtils.waitForCondition(() -> drainer.getState() == Thread.State.TIMED_WAITING, WAIT_MS,
-                "drain() should wait for the running decode");
+        join(start(fetch::drain));
 
         // only the creator of the lease has released it
         verify(lease, times(1)).release();
         assertTrue(pool.handedOut(response.array()));
-        assertTrue(drainer.isAlive());
 
         supplier.proceed.countDown();
         join(decoder);
-        join(drainer);
         verify(lease, times(2)).release();
         // the decode was stopped before the end, so the array is not used again
         verify(lease).taint();
@@ -238,13 +234,10 @@ public class FetchPredecoderTest {
         // offset of the fetch, and it does not match.
         assertEquals(0, fetch.nextFetchOffset());
         assertFalse(fetch.isExhausted());
-        Thread drainer = start(fetch::drain);
-        TestUtils.waitForCondition(() -> drainer.getState() == Thread.State.TIMED_WAITING, WAIT_MS,
-                "drain() should wait for the running decode");
+        join(start(fetch::drain));
 
         supplier.proceed.countDown();
         join(decoder);
-        join(drainer);
         assertTrue(fetch.fetchRecords(CONFIG, bytes, 10).isEmpty());
         assertEquals(0, fetch.nextFetchOffset());
         // none of the decoded records was handed out
@@ -370,35 +363,6 @@ public class FetchPredecoderTest {
         assertFalse(after.isEmpty());
         for (String outcome : after)
             assertEquals(expected.get(3), outcome);
-    }
-
-    /**
-     * fetchRecords() on a fetch that a decoder is decoding waits for the decoder, then returns the same records as
-     * without a decoder.
-     */
-    @Test
-    public void testFetchRecordsWaitsForRunningDecode() throws Exception {
-        IntFunction<byte[]> values = i -> ("value-" + i).getBytes();
-        List<ConsumerRecord<byte[], byte[]>> expected = newFetch(values, 2, Compression.lz4().build()).fetchRecords(CONFIG, bytes, 100);
-        assertEquals(2 * RECORDS_PER_BATCH, expected.size());
-
-        CompletedFetch fetch = newFetch(values, 2, Compression.lz4().build());
-        BlockingBufferSupplier supplier = new BlockingBufferSupplier();
-        Thread decoder = start(() -> fetch.predecode(CONFIG, bytes, supplier));
-        assertTrue(supplier.entered.await(WAIT_MS, TimeUnit.MILLISECONDS));
-        AtomicReference<List<ConsumerRecord<byte[], byte[]>>> result = new AtomicReference<>();
-        Thread application = start(() -> result.set(fetch.fetchRecords(CONFIG, bytes, 100)));
-        TestUtils.waitForCondition(() -> application.getState() == Thread.State.TIMED_WAITING, WAIT_MS,
-                "fetchRecords() should wait for the running decode");
-
-        supplier.proceed.countDown();
-        join(decoder);
-        join(application);
-        List<ConsumerRecord<byte[], byte[]>> records = result.get();
-        assertEquals(offsets(expected), offsets(records));
-        for (int i = 0; i < records.size(); i++)
-            assertArrayEquals(expected.get(i).value(), records.get(i).value());
-        assertTrue(fetch.isExhausted());
     }
 
     /**
