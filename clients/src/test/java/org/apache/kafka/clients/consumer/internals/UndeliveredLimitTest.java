@@ -48,6 +48,8 @@ import org.apache.kafka.common.utils.internals.LogContext;
 import org.apache.kafka.test.TestUtils;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.ByteBuffer;
 import java.time.Duration;
@@ -61,6 +63,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 
 import static org.apache.kafka.common.requests.FetchMetadata.INVALID_SESSION_ID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -391,6 +394,73 @@ public class UndeliveredLimitTest {
         assertEquals(Map.of(), consumer.sendFetches());
         consumer.read(500);
         assertEquals(Set.of(0, 1), consumer.sendFetches().keySet());
+    }
+
+    /**
+     * Two brokers use the whole limit, and a third broker needs room. The data of one broker is still being read, so it
+     * must stay. The data of the other one is paused, and it is dropped whatever the order of the brokers is.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    public void testPausedDataMakesRoomThoughAnotherBrokerIsOverItsQuota(int slowlyReadBroker) {
+        Consumer consumer = new Consumer();
+        int pausedBroker = 1 - slowlyReadBroker;
+        FullResponseBroker slowlyRead = new FullResponseBroker(consumer, slowlyReadBroker, partitions(0, 2));
+        FullResponseBroker paused = new FullResponseBroker(consumer, pausedBroker, partitions(2, 4));
+        FullResponseBroker needsRoom = new FullResponseBroker(consumer, 2, partitions(4, 5));
+        PausedHoarder hoarder = new PausedHoarder(consumer, partitions(2, 4));
+        WaitingPartition waiting = new WaitingPartition(consumer, tp(4));
+        SlowApplication application = new SlowApplication(consumer);
+        consumer.start();
+        waiting.pause();
+        for (int i = 0; i < 2; i++) {
+            Map<Integer, FetchRequest> requests = consumer.sendFetches();
+            slowlyRead.answer(requests);
+            paused.answer(requests);
+        }
+        assertEquals(FETCHED_LIMIT, consumer.fetchedBytes());
+        hoarder.pause();
+        waiting.resume();
+        assertEquals(Map.of(), consumer.sendFetches());
+
+        application.readOneRecord();
+        Map<Integer, FetchRequest> requests = consumer.sendFetches();
+        assertTrue(requests.containsKey(2), "nothing was dropped for the broker that needs room");
+        needsRoom.answer(requests);
+        assertEquals(Set.copyOf(List.of(tp(0), tp(1), tp(4))), consumer.read(500));
+        assertTrue(consumer.stats().chargedPeakBytes.get() <= FETCHED_LIMIT);
+    }
+
+    /** The network thread asks for room for another broker, just when a poll is about to answer the request before. */
+    @Test
+    public void testRequestThatArrivesDuringAPollIsNotLost() throws Exception {
+        Consumer consumer = new Consumer();
+        PausedHoarder hoarder = new PausedHoarder(consumer, List.of(tp(0), tp(1), tp(3), tp(4)));
+        WaitingPartition waitedBefore = new WaitingPartition(consumer, tp(2));
+        WaitingPartition waitsNow = new WaitingPartition(consumer, tp(5));
+        FullResponseBroker broker = new FullResponseBroker(consumer, 0, partitions(0, 3));
+        FullResponseBroker otherBroker = new FullResponseBroker(consumer, 1, partitions(3, 6));
+        consumer.start();
+        waitedBefore.pause();
+        waitsNow.pause();
+        for (int i = 0; i < 2; i++) {
+            Map<Integer, FetchRequest> requests = consumer.sendFetches();
+            broker.answer(requests);
+            otherBroker.answer(requests);
+        }
+        hoarder.pause();
+        waitedBefore.resume();
+        assertEquals(Map.of(), consumer.sendFetches());
+        waitedBefore.pause();
+        waitsNow.resume();
+
+        StoppedNetworkThread networkThread = new StoppedNetworkThread(consumer, Map.of(1, Set.of(tp(5))));
+        PollingThread poll = new PollingThread(consumer);
+        poll.waitUntilBlocked();
+        networkThread.finish();
+        poll.finish();
+
+        assertEquals(Set.of(1), consumer.sendFetches().keySet(), "the poll forgot the new request");
     }
 
     /**
@@ -1041,6 +1111,56 @@ public class UndeliveredLimitTest {
         void readAll() {
             assertEquals(Set.of(partition), consumer.read(500));
             assertEquals(Set.of(), consumer.read(500));
+        }
+    }
+
+    /** A network thread that stops in the middle of its request for room until {@link #finish()}. */
+    private static final class StoppedNetworkThread {
+        private final CountDownLatch started = new CountDownLatch(1);
+        private final CountDownLatch proceed = new CountDownLatch(1);
+        private final Thread thread;
+
+        StoppedNetworkThread(Consumer consumer, Map<Integer, Set<TopicPartition>> waitingForRoom) throws InterruptedException {
+            Map<Integer, Set<TopicPartition>> stopsWhenRead = new HashMap<>(waitingForRoom) {
+                @Override
+                public void forEach(BiConsumer<? super Integer, ? super Set<TopicPartition>> action) {
+                    started.countDown();
+                    try {
+                        proceed.await();
+                    } catch (InterruptedException e) {
+                        throw new IllegalStateException(e);
+                    }
+                    super.forEach(action);
+                }
+            };
+            thread = new Thread(() -> consumer.buffer.askToDropData(stopsWhenRead, false, consumer.subscriptions));
+            thread.start();
+            assertTrue(started.await(TestUtils.DEFAULT_MAX_WAIT_MS, TimeUnit.MILLISECONDS));
+        }
+
+        void finish() throws InterruptedException {
+            proceed.countDown();
+            thread.join(TestUtils.DEFAULT_MAX_WAIT_MS);
+            assertFalse(thread.isAlive());
+        }
+    }
+
+    /** An application thread that polls once. */
+    private static final class PollingThread {
+        private final Thread thread;
+
+        PollingThread(Consumer consumer) {
+            thread = new Thread(() -> consumer.read(500));
+            thread.start();
+        }
+
+        void waitUntilBlocked() throws InterruptedException {
+            TestUtils.waitForCondition(() -> thread.getState() == Thread.State.WAITING, "the poll does not wait for the buffer");
+        }
+
+        void finish() throws InterruptedException {
+            thread.join(TestUtils.DEFAULT_MAX_WAIT_MS);
+            assertFalse(thread.isAlive());
         }
     }
 
