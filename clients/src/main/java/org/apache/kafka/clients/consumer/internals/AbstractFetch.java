@@ -521,6 +521,10 @@ public abstract class AbstractFetch implements Closeable {
             }
         }
 
+        // A node with data that the application can read gets room when that data is read. It often waits like this, so
+        // the network thread must not look through all the buffered data each time.
+        if (!staleInFront)
+            nodesOfBuffered.values().forEach(node -> waitingForRoom.remove(node.id()));
         // The next poll then drops the data that is in the way, and the fetch can be sent.
         if (fetchBuffer.askToDropData(waitingForRoom, prefetch() && staleInFront, subscriptions))
             fetchBuffer.wakeup();
