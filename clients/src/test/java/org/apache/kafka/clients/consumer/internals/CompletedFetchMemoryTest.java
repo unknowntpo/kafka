@@ -206,6 +206,27 @@ public class CompletedFetchMemoryTest {
         assertEquals(0, limit.reserved());
     }
 
+    /** One record has a header. Only the poll that takes this record gives back the room of the header. */
+    @Test
+    public void testRoomOfAHeaderIsGivenBackWithItsRecord() throws Exception {
+        SimpleRecord[] batch = new SimpleRecord[100];
+        for (int i = 0; i < batch.length; i++)
+            batch[i] = i == 85 ? withHeader(new byte[1000]) : new SimpleRecord(new byte[1000]);
+        CompletedFetch fetch = newFetch(MemoryRecords.withRecords(0, Compression.NONE, batch).buffer(), List.of(),
+                mock(FetchMetricsAggregator.class));
+        DecodedBytesLimit limit = new DecodedBytesLimit(0);
+        predecodeOnOtherThread(fetch, CONFIG, limit);
+
+        for (int first = 0; first < batch.length; first += 10) {
+            long before = limit.reserved();
+            assertEquals(10, fetch.fetchRecords(CONFIG, bytes, 10).size());
+            long expected = 10 * (1000 + CompletedFetch.RECORD_OVERHEAD_BYTES) + (first == 80 ? CompletedFetch.HEADER_OVERHEAD_BYTES : 0);
+            // each record also has a few bytes for its fields
+            assertEquals(expected, before - limit.reserved(), 120, "from record " + first);
+        }
+        assertEquals(0, limit.reserved());
+    }
+
     private static SimpleRecord withHeader(byte[] value) {
         return new SimpleRecord(0, null, value, new Header[]{new RecordHeader("id", "trace".getBytes())});
     }

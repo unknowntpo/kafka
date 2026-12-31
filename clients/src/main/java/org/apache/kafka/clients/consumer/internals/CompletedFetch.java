@@ -139,10 +139,11 @@ public class CompletedFetch {
     private int predecodedPagePos;
     // The number of records that the decoder decoded
     private int predecodedCount;
-    // predecodedBytes[i] is the value of bytesRead after the decoder decoded its record number i, and
-    // predecodedMemory[i] is the value of decodedMemory
+    // predecodedBytes[i] is the value of bytesRead after the decoder decoded its record number i
     private int[] predecodedBytes;
-    private int[] predecodedMemory;
+    // predecodedHeaderMemory[i] is the part of decodedMemory that is for headers, after record number i. Null if no
+    // record has headers.
+    private int[] predecodedHeaderMemory;
     // The estimated memory of all records that the decoder decoded
     private int decodedMemory;
     // The decompression array that is in decodedMemory already, because a header points into it
@@ -342,7 +343,7 @@ public class CompletedFetch {
     private void dropPredecoded() {
         predecoded = null;
         predecodedBytes = null;
-        predecodedMemory = null;
+        predecodedHeaderMemory = null;
         decodedMemory = 0;
         predecodedCount = 0;
         releaseReservedBytes(reservedBytes);
@@ -701,9 +702,9 @@ public class CompletedFetch {
             if (maxRecords <= 0)
                 return Collections.emptyList();
             List<ConsumerRecord<K, V>> records = takePredecoded(maxRecords);
-            int memoryBefore = predecodedPos == 0 ? 0 : predecodedMemory[predecodedPos - 1];
+            int memoryBefore = predecodedMemory(predecodedPos);
             predecodedPos += records.size();
-            releaseReservedBytes(predecodedMemory[predecodedPos - 1] - memoryBefore);
+            releaseReservedBytes(predecodedMemory(predecodedPos) - memoryBefore);
             if (predecodedPos < predecodedCount) {
                 ConsumerRecord<K, V> last = records.get(records.size() - 1);
                 appNextFetchOffset = last.offset() + 1;
@@ -761,19 +762,33 @@ public class CompletedFetch {
             countedArray = decompressionArrayInUse();
         List<ConsumerRecord<?, ?>> page = predecoded.peekLast();
         if (page == null || page.size() >= maxPageSize) {
-            page = new ArrayList<>();
+            // A fetch that fills one page often fills the next one too.
+            page = page == null ? new ArrayList<>() : new ArrayList<>(maxPageSize);
             predecoded.addLast(page);
         }
         page.add(record);
         if (predecodedBytes == null) {
             predecodedBytes = new int[64];
-            predecodedMemory = new int[64];
         } else if (predecodedCount == predecodedBytes.length) {
             predecodedBytes = Arrays.copyOf(predecodedBytes, predecodedCount * 2);
-            predecodedMemory = Arrays.copyOf(predecodedMemory, predecodedCount * 2);
+            if (predecodedHeaderMemory != null)
+                predecodedHeaderMemory = Arrays.copyOf(predecodedHeaderMemory, predecodedCount * 2);
         }
-        predecodedBytes[predecodedCount] = bytesRead;
-        predecodedMemory[predecodedCount++] = decodedMemory;
+        predecodedBytes[predecodedCount++] = bytesRead;
+        int headerMemory = decodedMemory - bytesRead - predecodedCount * RECORD_OVERHEAD_BYTES;
+        if (headerMemory > 0) {
+            if (predecodedHeaderMemory == null)
+                predecodedHeaderMemory = new int[predecodedBytes.length];
+            predecodedHeaderMemory[predecodedCount - 1] = headerMemory;
+        }
+    }
+
+    // The estimated memory of the first records that the decoder decoded
+    private int predecodedMemory(int records) {
+        if (records == 0)
+            return 0;
+        int headerMemory = predecodedHeaderMemory == null ? 0 : predecodedHeaderMemory[records - 1];
+        return predecodedBytes[records - 1] + records * RECORD_OVERHEAD_BYTES + headerMemory;
     }
 
     /**
