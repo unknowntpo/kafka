@@ -35,8 +35,11 @@ import org.apache.kafka.common.message.FetchResponseData;
 import org.apache.kafka.common.metrics.Metrics;
 import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.common.record.internal.CompressionType;
+import org.apache.kafka.common.record.internal.ControlRecordType;
+import org.apache.kafka.common.record.internal.EndTransactionMarker;
 import org.apache.kafka.common.record.internal.MemoryRecords;
 import org.apache.kafka.common.record.internal.MemoryRecordsBuilder;
+import org.apache.kafka.common.record.internal.SimpleRecord;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.Deserializer;
 import org.apache.kafka.common.serialization.IntegerDeserializer;
@@ -82,6 +85,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isA;
 import static org.mockito.Mockito.doAnswer;
@@ -680,7 +684,7 @@ public class FetchPredecoderTest {
     @EnumSource(value = CompressionType.class, names = {"NONE", "LZ4"})
     public void testTheApplicationThreadDecodesTheRecordsThatDoNotFitIntoTheLimit(CompressionType compression) throws Exception {
         IntFunction<byte[]> values = i -> ("value-" + i).getBytes();
-        DecodedBytesLimit roomForSomeRecords = new DecodedBytesLimit(60);
+        DecodedBytesLimit roomForSomeRecords = new DecodedBytesLimit(3 * (CompletedFetch.RECORD_OVERHEAD_BYTES + 25));
         CompletedFetch fetch = newFetch(values, 2, Compression.of(compression).build());
         FetchBuffer buffer = new FetchBuffer(new LogContext());
         FetchBufferStats stats = buffer.stats();
@@ -706,7 +710,7 @@ public class FetchPredecoderTest {
         long recordBytes = applicationDecodedBytes(newFetch(values, 2, Compression.of(compression).build()));
         long left = stats.applicationDecodedBytes.get();
         assertTrue(left > 0 && left < recordBytes, left + " of " + recordBytes + " bytes were decoded by the application thread");
-        assertTrue(recordBytes - left <= 60, "the decoder decoded more than the limit");
+        assertTrue(recordBytes - left <= 3 * 25, "the decoder decoded more than the limit");
     }
 
     // The application thread decodes the whole fetch.
@@ -760,10 +764,99 @@ public class FetchPredecoderTest {
 
         fetch.fetchRecords(CONFIG, bytes, 4);
         long sixRecords = limit.reserved();
-        assertTrue(sixRecords > 6_000 && sixRecords < 7_000, sixRecords + " bytes are reserved");
+        assertEquals(allRecords * 6 / 10, sixRecords, 10);
 
         fetch.drain();
         assertEquals(0, limit.reserved());
+    }
+
+    /**
+     * The partition is paused after the application has taken some of the decoded records. The others give up their
+     * room, and after a resume the application gets the same records.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {0, 3, 5, 7})
+    public void testPausedFetchGivesUpItsDecodedRecords(int taken) throws Exception {
+        DecodedBytesLimit limit = new DecodedBytesLimit(1024 * 1024);
+        FetchBuffer buffer = new FetchBuffer(new LogContext());
+        FetchMetricsAggregator metrics = mock(FetchMetricsAggregator.class);
+        ByteBuffer data = ByteBuffer.allocate(SIZE);
+        writeBatches(data, Compression.lz4().build(), 2, i -> ("value-" + i).getBytes());
+        CompletedFetch fetch = newFetch(data, metrics, null);
+        buffer.add(fetch);
+        join(start(() -> fetch.predecode(CONFIG, bytes, BufferSupplier.create(), limit)));
+        List<ConsumerRecord<byte[], byte[]>> records = new ArrayList<>();
+        if (taken > 0)
+            records.addAll(fetch.fetchRecords(CONFIG, bytes, taken));
+
+        fetch.setAside(false);
+        assertTrue(limit.reserved() > 0, "the records stay while there is room");
+        fetch.setAside(true);
+        fetch.setAside(true);
+        assertEquals(0, limit.reserved());
+        assertEquals(fetch.sizeInBytes, buffer.stats().undeliveredBytes.get());
+        assertEquals(1, buffer.stats().pausedUndecodeCount.get());
+
+        while (!fetch.isExhausted())
+            records.addAll(fetch.fetchRecords(CONFIG, bytes, 2));
+        assertEquals(ALL_OFFSETS, offsets(records));
+        for (int i = 0; i < records.size(); i++)
+            assertArrayEquals(("value-" + i).getBytes(), records.get(i).value());
+        fetch.drain();
+        verify(metrics).record(eq(TP), anyInt(), eq(10));
+    }
+
+    /** The first batch was aborted. Its records do not come back after the decode starts again behind it. */
+    @Test
+    public void testDecodeStartsAgainBehindAnAbortedTransaction() throws Exception {
+        long abortedProducer = 1;
+        long otherProducer = 2;
+        ByteBuffer data = ByteBuffer.allocate(SIZE);
+        SimpleRecord[] three = {new SimpleRecord("a".getBytes()), new SimpleRecord("b".getBytes()), new SimpleRecord("c".getBytes())};
+        data.put(MemoryRecords.withRecords(0, Compression.NONE, three).buffer());
+        data.put(MemoryRecords.withTransactionalRecords(3, Compression.NONE, abortedProducer, (short) 0, 0, 0, three).buffer());
+        data.put(MemoryRecords.withTransactionalRecords(6, Compression.NONE, otherProducer, (short) 0, 0, 0, three).buffer());
+        data.put(MemoryRecords.withEndTransactionMarker(9, 0, 0, abortedProducer, (short) 0,
+                new EndTransactionMarker(ControlRecordType.ABORT, 0)).buffer());
+        data.put(MemoryRecords.withTransactionalRecords(10, Compression.NONE, abortedProducer, (short) 0, 3, 0, three).buffer());
+        data.flip();
+        CompletedFetch fetch = newFetch(data, mock(FetchMetricsAggregator.class), null);
+        fetch.partitionData.setAbortedTransactions(List.of(new FetchResponseData.AbortedTransaction().setProducerId(abortedProducer).setFirstOffset(3)));
+        CompletedFetch committed = newReadCommittedFetch(fetch);
+        FetchConfig config = new FetchConfig(1, SIZE, 0, SIZE, 500, true, "", IsolationLevel.READ_COMMITTED);
+        join(start(() -> committed.predecode(config, bytes, BufferSupplier.create(), NO_LIMIT)));
+
+        List<ConsumerRecord<byte[], byte[]>> records = new ArrayList<>(committed.fetchRecords(config, bytes, 4));
+        committed.setAside(true);
+        while (!committed.isExhausted())
+            records.addAll(committed.fetchRecords(config, bytes, 1));
+        assertEquals(List.of(0L, 1L, 2L, 6L, 7L, 8L, 10L, 11L, 12L), offsets(records));
+        assertEquals(13, committed.nextFetchOffset());
+    }
+
+    /** The application thread is inside a batch when the partition is paused. It goes on at the same record later. */
+    @Test
+    public void testPausedFetchIsReadOnInsideABatch() {
+        CompletedFetch fetch = newFetch(i -> ("value-" + i).getBytes(), 2, Compression.lz4().build());
+        List<ConsumerRecord<byte[], byte[]>> records = new ArrayList<>();
+        while (!fetch.isExhausted()) {
+            records.addAll(fetch.fetchRecords(CONFIG, bytes, 3));
+            fetch.setAside(true);
+            fetch.setAside(true);
+        }
+        assertEquals(ALL_OFFSETS, offsets(records));
+    }
+
+    /** A small batch that is very large when it is decompressed is not decompressed as a whole. */
+    @Test
+    public void testBatchWithAHighCompressionRatio() throws Exception {
+        int valueBytes = CompletedFetch.MAX_DECOMPRESSION_ARRAY_BYTES / 2;
+        CompletedFetch fetch = newFetch(i -> new byte[valueBytes], 2, Compression.lz4().build());
+        assertTrue(fetch.sizeInBytes < valueBytes);
+        join(start(() -> fetch.predecode(CONFIG, bytes, BufferSupplier.create(), NO_LIMIT)));
+        List<ConsumerRecord<byte[], byte[]>> records = fetch.fetchRecords(CONFIG, bytes, 100);
+        assertEquals(ALL_OFFSETS, offsets(records));
+        records.forEach(record -> assertArrayEquals(new byte[valueBytes], record.value()));
     }
 
     /** The application keeps the first page of a fetch. The other records can still be collected. */
@@ -907,6 +1000,14 @@ public class FetchPredecoderTest {
         ByteBuffer buffer = ByteBuffer.allocate(SIZE);
         writeBatches(buffer, compression, batches, values);
         return newFetch(buffer, mock(FetchMetricsAggregator.class), null, supplier);
+    }
+
+    /** Reads the aborted transactions of the given fetch too. */
+    private CompletedFetch newReadCommittedFetch(CompletedFetch fetch) {
+        ConsumerSubscriptionState subscriptions = new ConsumerSubscriptionState(new LogContext(), AutoOffsetResetStrategy.NONE);
+        subscriptions.assignFromUser(Set.of(TP));
+        return new CompletedFetch(new LogContext().logger(CompletedFetch.class), subscriptions, BufferSupplier.create(), TP,
+                fetch.partitionData, mock(FetchMetricsAggregator.class), 0L);
     }
 
     /** Two batches without compression; the second one fails its CRC check. */

@@ -367,9 +367,21 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
      * @param decompressionArray an array that nothing points into any more, or null to allocate a new one
      */
     public ReusingRecordIterator reusingIterator(BufferSupplier bufferSupplier, byte[] decompressionArray) {
+        return reusingIterator(bufferSupplier, decompressionArray, Integer.MAX_VALUE);
+    }
+
+    /**
+     * The same as {@link #reusingIterator(BufferSupplier, byte[])}, but with a bound for the array.
+     *
+     * @param maxArrayBytes the largest array to decompress the batch into
+     * @return null if the records do not fit into an array of this size. Read them as a stream then.
+     */
+    public ReusingRecordIterator reusingIterator(BufferSupplier bufferSupplier, byte[] decompressionArray, int maxArrayBytes) {
         final ByteBuffer records;
         if (isCompressed()) {
-            records = decompressedRecords(bufferSupplier, decompressionArray);
+            records = decompressedRecords(bufferSupplier, decompressionArray, maxArrayBytes);
+            if (records == null)
+                return null;
         } else {
             records = this.buffer.duplicate();
             records.position(RECORDS_OFFSET);
@@ -377,13 +389,19 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
         return new ReusingRecordIterator(records, isCompressed() ? records.array() : null);
     }
 
-    private ByteBuffer decompressedRecords(BufferSupplier bufferSupplier, byte[] decompressionArray) {
-        byte[] out = decompressionArray != null ? decompressionArray : new byte[Math.max(1024, 4 * sizeInBytes())];
+    private ByteBuffer decompressedRecords(BufferSupplier bufferSupplier, byte[] decompressionArray, int maxArrayBytes) {
+        if (sizeInBytes() >= maxArrayBytes)
+            return null;
+        byte[] out = decompressionArray != null ? decompressionArray
+                : new byte[(int) Math.min(maxArrayBytes, Math.max(1024L, 4L * sizeInBytes()))];
         int size = 0;
         try (InputStream in = recordInputStream(bufferSupplier)) {
             while (true) {
-                if (size == out.length)
-                    out = Arrays.copyOf(out, 2 * out.length);
+                if (size == out.length) {
+                    if (out.length >= maxArrayBytes)
+                        return null;
+                    out = Arrays.copyOf(out, (int) Math.min(maxArrayBytes, 2L * out.length));
+                }
                 int read = in.read(out, size, out.length - size);
                 if (read < 0)
                     break;

@@ -155,6 +155,8 @@ public abstract class AbstractFetch implements Closeable {
     protected void handleFetchSuccess(final Node fetchTarget,
                                       final FetchSessionHandler.FetchRequestData data,
                                       final ClientResponse resp) {
+        FetchedResponse fetchedResponse = null;
+        int partsToAdd = 0;
         try {
             final FetchResponse response = (FetchResponse) resp.responseBody();
             final FetchSessionHandler handler = sessionHandler(fetchTarget.id());
@@ -187,6 +189,9 @@ public abstract class AbstractFetch implements Closeable {
             // If this method fails before the end, the lease keeps its hold and the buffer is never reused.
             ReceiveBufferPool receiveBufferPool = receiveBufferPool();
             ReceiveBufferPool.Lease receiveLease = receiveBufferPool != null ? new ReceiveBufferPool.Lease(receiveBufferPool) : null;
+
+            for (FetchResponseData.PartitionData partitionData : responseData.values())
+                responseBytes += FetchResponse.recordsSize(partitionData);
 
             for (Map.Entry<TopicPartition, FetchResponseData.PartitionData> entry : responseData.entrySet()) {
                 TopicPartition partition = entry.getKey();
@@ -232,7 +237,11 @@ public abstract class AbstractFetch implements Closeable {
                         partitionData,
                         metricAggregator,
                         fetchOffset);
-                completedFetch.setNodeId(fetchTarget.id());
+                if (fetchedResponse == null) {
+                    partsToAdd = responseData.size();
+                    fetchedResponse = fetchBuffer.limit().received(fetchTarget.id(), responseBytes, partsToAdd);
+                }
+                completedFetch.setResponse(fetchedResponse);
                 if (receiveLease != null) {
                     // before the fetch is added to the buffer, where another thread may drain it
                     if (partitionData.records() instanceof MemoryRecords)
@@ -240,8 +249,8 @@ public abstract class AbstractFetch implements Closeable {
                     else
                         receiveLease.taint();
                 }
+                partsToAdd--;
                 fetchBuffer.add(completedFetch);
-                responseBytes += completedFetch.sizeInBytes;
             }
 
             if (receiveLease != null)
@@ -268,6 +277,9 @@ public abstract class AbstractFetch implements Closeable {
                 );
             }
         } finally {
+            // none, unless the response was invalid
+            for (; partsToAdd > 0; partsToAdd--)
+                fetchedResponse.release();
             removePendingFetchRequest(fetchTarget, data.metadata().sessionId());
         }
     }
@@ -314,6 +326,7 @@ public abstract class AbstractFetch implements Closeable {
     private void removePendingFetchRequest(Node fetchTarget, int sessionId) {
         log.debug("Removing pending request for fetch session: {} for node: {}", sessionId, fetchTarget);
         nodesWithPendingFetchRequests.remove(fetchTarget.id());
+        fetchBuffer.limit().cancelReservation(fetchTarget.id());
 
         // Wake the buffer whenever a node stops having a request in flight, whatever the outcome was: data, an
         // empty response, a fetch session error, or a failure. This ensures the caller is not left waiting on a
@@ -336,6 +349,8 @@ public abstract class AbstractFetch implements Closeable {
 
         // Null for a request that closes a fetch session
         final Integer maxBytes = requestMaxBytes.remove(fetchTarget.id());
+        if (maxBytes != null)
+            fetchBuffer.limit().reserve(fetchTarget.id(), maxBytes);
         final FetchRequest.Builder request = FetchRequest.Builder
                 .forConsumer(maxVersion, fetchConfig.maxWaitMs, fetchConfig.minBytes, requestData.toSend())
                 .isolationLevel(fetchConfig.isolationLevel)
@@ -462,10 +477,15 @@ public abstract class AbstractFetch implements Closeable {
         Set<Integer> nodesWithDeliverableData = new HashSet<>();
         nodesOfBuffered.values().forEach(node -> nodesWithDeliverableData.add(node.id()));
         Set<Integer> blockedNodes = prefetchBlockedNodes(buffered, nodesOfBuffered);
-        Map<Integer, Long> usedBytes = fetchBuffer.bytesByNode();
-        nodes.values().forEach(node -> usedBytes.putIfAbsent(node.id(), 0L));
-        long quota = fetchBuffer.limit().quotaPerNode(usedBytes.size());
-        fetchBuffer.stats().recordNodeQuotas(usedBytes, quota);
+        Set<Integer> nodeIds = new HashSet<>();
+        Set<Integer> nodesWithDroppedData = new HashSet<>();
+        nodes.forEach((partition, node) -> {
+            nodeIds.add(node.id());
+            if (fetchBuffer.wasDropped(partition))
+                nodesWithDroppedData.add(node.id());
+        });
+        UndeliveredLimit.Plan plan = fetchBuffer.limit().plan(nodeIds);
+        Map<Integer, Long> bytesToFree = new HashMap<>();
         requestMaxBytes.clear();
 
         for (Map.Entry<TopicPartition, Node> entry : nodes.entrySet()) {
@@ -488,9 +508,11 @@ public abstract class AbstractFetch implements Closeable {
                 // entire fetch session being evicted. So a node gets no request while one of its buffered
                 // partitions cannot be prefetched, or while its buffered data is over the prefetch limit.
                 log.trace("Skipping fetch for partition {} because its leader node {} hosts buffered partitions", partition, node);
-            } else if (prefetch() && requestMaxBytes.computeIfAbsent(node.id(), id -> fetchBuffer.limit().maxBytes(quota,
-                    usedBytes.get(id), nodesWithDeliverableData.contains(id), fetchConfig, fetchBuffer.stats())) == 0) {
+            } else if (prefetch() && requestMaxBytes.computeIfAbsent(node.id(),
+                    id -> plan.maxBytes(id, nodesWithDroppedData.contains(id), fetchConfig)) == 0) {
                 log.trace("Skipping fetch for partition {} because the data of node {} that waits uses its quota", partition, node);
+                if (!nodesWithDeliverableData.contains(node.id()))
+                    bytesToFree.putAll(plan.bytesToFree(node.id()));
             } else {
                 // if there is a leader and no in-flight requests, issue a new fetch
                 FetchSessionHandler.Builder builder = fetchable.computeIfAbsent(node, k -> {
@@ -516,6 +538,10 @@ public abstract class AbstractFetch implements Closeable {
                         fetchConfig.isolationLevel, partition, fetchOffset, position, node);
             }
         }
+
+        // The application thread drops the data that is in the way, and the next poll sends the fetch.
+        if (prefetch() && fetchBuffer.askToDropPausedData(bytesToFree, subscriptions::isPaused, subscriptions::isFetchable))
+            fetchBuffer.wakeup();
 
         // If no request can be sent but a fetchable partition has buffered data, this is a safe point to wake
         // the buffer immediately because progress can be made by consuming the buffered data. If nothing is

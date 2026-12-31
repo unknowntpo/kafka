@@ -61,7 +61,8 @@ final class DecodedBytesLimit {
         }
     }
 
-    private boolean hasRoom() {
+    /** Whether at least half of the limit is free. */
+    boolean hasRoom() {
         return reserved.get() <= limit / 2;
     }
 

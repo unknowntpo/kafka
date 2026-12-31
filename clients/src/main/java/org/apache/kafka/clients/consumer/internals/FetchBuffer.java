@@ -27,8 +27,10 @@ import org.slf4j.Logger;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -65,7 +67,10 @@ public class FetchBuffer implements AutoCloseable {
     private CompletedFetch nextInLineFetch;
 
     private final UndeliveredLimit limit;
-    private final FetchBufferStats stats = new FetchBufferStats();
+    // What the network thread asks to drop, see askToDropPausedData. Written with the lock.
+    private volatile Map<Integer, Long> bytesToDropByNode = Map.of();
+    // See wasDropped
+    private final Set<TopicPartition> droppedPartitions = ConcurrentHashMap.newKeySet();
 
     // Partitions whose buffered data was found stale by the application thread. No prefetch is sent for them
     // until a fetch has been sent from the consumed position again.
@@ -85,15 +90,7 @@ public class FetchBuffer implements AutoCloseable {
         try {
             lock.lock();
             final Map<TopicPartition, BufferedState> states = new HashMap<>();
-            final CompletedFetch next = nextInLineFetch;
-            if (next != null && !next.isConsumed())
-                addBufferedState(states, next);
-            // For a moment the collector has a fetch both as the next in line and at the head of the queue.
-            // It must be counted once.
-            completedFetches.forEach(cf -> {
-                if (cf != next)
-                    addBufferedState(states, cf);
-            });
+            unconsumedFetches().forEach(cf -> addBufferedState(states, cf));
             return states;
         } finally {
             lock.unlock();
@@ -123,23 +120,125 @@ public class FetchBuffer implements AutoCloseable {
     }
 
     /**
-     * Returns the bytes of the buffered fetches that are not used up, by the broker that sent them.
+     * Asks the application thread to drop data of paused partitions the next time it collects records. The network
+     * thread calls this when a partition that the application wants to read has no data, and there is no room to fetch
+     * more. Only the application thread can drop the data, because it may have open streams of these fetches.
+     *
+     * @param bytesByNode how many bytes to free, by the broker that sent them
+     * @return true if there is data that can be dropped, so that it is worth to wake up the application thread
      */
-    Map<Integer, Long> bytesByNode() {
+    boolean askToDropPausedData(Map<Integer, Long> bytesByNode, Predicate<TopicPartition> isPaused, Predicate<TopicPartition> isFetchable) {
         try {
             lock.lock();
-            final Map<Integer, Long> bytes = new HashMap<>();
-            final CompletedFetch next = nextInLineFetch;
-            if (next != null && !next.isConsumed())
-                bytes.merge(next.nodeId(), (long) next.sizeInBytes, Long::sum);
-            completedFetches.forEach(cf -> {
-                if (cf != next)
-                    bytes.merge(cf.nodeId(), (long) cf.sizeInBytes, Long::sum);
-            });
-            return bytes;
+            bytesToDropByNode = bytesByNode;
+            return !bytesByNode.isEmpty() && !pausedDataToDrop(bytesByNode, isPaused, isFetchable).isEmpty();
         } finally {
             lock.unlock();
         }
+    }
+
+    /**
+     * Drops data of paused partitions if the network thread asked for it. The partitions fetch it again from their
+     * position after they are resumed. This is the only place that drops data to make room. Called on the application
+     * thread.
+     */
+    void dropPausedDataIfAsked(Predicate<TopicPartition> isPaused, Predicate<TopicPartition> isFetchable) {
+        if (bytesToDropByNode.isEmpty())
+            return;
+        Set<CompletedFetch> toDrop;
+        try {
+            lock.lock();
+            toDrop = pausedDataToDrop(bytesToDropByNode, isPaused, isFetchable);
+            bytesToDropByNode = Map.of();
+            completedFetches.removeIf(toDrop::contains);
+            if (nextInLineFetch != null && toDrop.contains(nextInLineFetch))
+                nextInLineFetch = null;
+        } finally {
+            lock.unlock();
+        }
+        for (CompletedFetch fetch : toDrop) {
+            log.debug("Dropping {} bytes of paused partition {} to make room", fetch.sizeInBytes, fetch.partition);
+            droppedPartitions.add(fetch.partition);
+            stats().pausedDropCount.incrementAndGet();
+            stats().pausedDropBytes.addAndGet(fetch.sizeInBytes);
+            fetch.drain();
+        }
+    }
+
+    /**
+     * Chooses the data to drop. A response is freed only as a whole, so only responses are chosen of which nothing but
+     * data of paused partitions is left. The oldest one is dropped first.
+     *
+     * <p>Data that was already dropped once, and of which nothing was returned since, is dropped last, and then the
+     * newest first. So when the application resumes many partitions in turn, the data that has waited longest is still
+     * there when its turn comes. Otherwise each partition could lose its data again before the application reads it.
+     *
+     * <p>Nothing is dropped for a broker that has data the application can read. Reading it makes room too.
+     */
+    private Set<CompletedFetch> pausedDataToDrop(Map<Integer, Long> bytesByNode, Predicate<TopicPartition> isPaused,
+                                                 Predicate<TopicPartition> isFetchable) {
+        Map<FetchedResponse, List<CompletedFetch>> byResponse = new HashMap<>();
+        Set<Integer> nodesToWaitFor = new HashSet<>();
+        for (CompletedFetch fetch : unconsumedFetches()) {
+            byResponse.computeIfAbsent(fetch.response(), r -> new ArrayList<>()).add(fetch);
+            if (isFetchable.test(fetch.partition))
+                nodesToWaitFor.add(fetch.response().node);
+        }
+
+        List<FetchedResponse> candidates = new ArrayList<>();
+        Set<FetchedResponse> droppedBefore = new HashSet<>();
+        byResponse.forEach((response, fetches) -> {
+            if (bytesByNode.containsKey(response.node) && !nodesToWaitFor.contains(response.node)
+                    && fetches.size() == response.partsLeft() && fetches.stream().allMatch(fetch -> isPaused.test(fetch.partition))) {
+                candidates.add(response);
+                if (fetches.stream().anyMatch(fetch -> droppedPartitions.contains(fetch.partition)))
+                    droppedBefore.add(response);
+            }
+        });
+        candidates.sort(Comparator.comparing((FetchedResponse response) -> droppedBefore.contains(response))
+                .thenComparingLong(response -> droppedBefore.contains(response) ? -response.sequence : response.sequence));
+
+        Set<CompletedFetch> toDrop = new LinkedHashSet<>();
+        Map<Integer, Long> missing = new HashMap<>(bytesByNode);
+        for (FetchedResponse response : candidates) {
+            if (missing.get(response.node) <= 0)
+                continue;
+            missing.merge(response.node, -response.bytes, Long::sum);
+            for (CompletedFetch fetch : byResponse.get(response)) {
+                toDrop.add(fetch);
+                // Later data of the partition does not continue from its position any more.
+                byResponse.forEach((later, fetches) -> {
+                    if (later.sequence > response.sequence)
+                        fetches.stream().filter(other -> other.partition.equals(fetch.partition)).forEach(toDrop::add);
+                });
+            }
+        }
+        return toDrop;
+    }
+
+    /** Whether data of the partition was dropped to make room, and no record of it was returned since. */
+    boolean wasDropped(TopicPartition partition) {
+        return droppedPartitions.contains(partition);
+    }
+
+    /** Called when records of the partition are returned to the application. */
+    void recordsReturned(TopicPartition partition) {
+        if (!droppedPartitions.isEmpty())
+            droppedPartitions.remove(partition);
+    }
+
+    // Called with the lock. The next fetch in line comes first. For a moment the collector has it at the head of the
+    // queue too, but it is returned once.
+    private List<CompletedFetch> unconsumedFetches() {
+        List<CompletedFetch> fetches = new ArrayList<>();
+        final CompletedFetch next = nextInLineFetch;
+        if (next != null && !next.isConsumed())
+            fetches.add(next);
+        completedFetches.forEach(cf -> {
+            if (cf != next)
+                fetches.add(cf);
+        });
+        return fetches;
     }
 
     /**
@@ -227,7 +326,7 @@ public class FetchBuffer implements AutoCloseable {
 
         try {
             lock.lock();
-            completedFetches.forEach(cf -> cf.countIn(stats));
+            completedFetches.forEach(cf -> cf.countIn(limit));
             this.completedFetches.addAll(completedFetches);
             wokenup.set(true);
             blockingCondition.signalAll();
@@ -248,7 +347,8 @@ public class FetchBuffer implements AutoCloseable {
             lock.lock();
             List<CompletedFetch> laterFetches = new ArrayList<>(completedFetches);
             completedFetches.clear();
-            completedFetches.addAll(takenFetches);
+            // the partition may have been unassigned in the meantime
+            takenFetches.stream().filter(cf -> !cf.isConsumed()).forEach(completedFetches::add);
             completedFetches.addAll(laterFetches);
         } finally {
             lock.unlock();
@@ -259,8 +359,13 @@ public class FetchBuffer implements AutoCloseable {
         return limit;
     }
 
+    /** Whether so many decoded records wait that the decoder threads do not start on another fetch. */
+    boolean needsDecodedRoom() {
+        return !limit.decoded().hasRoom();
+    }
+
     FetchBufferStats stats() {
-        return stats;
+        return limit.stats();
     }
 
     CompletedFetch nextInLineFetch() {
@@ -369,6 +474,7 @@ public class FetchBuffer implements AutoCloseable {
                 nextInLineFetch = null;
 
             prefetchInvalidated.retainAll(partitions);
+            droppedPartitions.retainAll(partitions);
         } finally {
             lock.unlock();
         }

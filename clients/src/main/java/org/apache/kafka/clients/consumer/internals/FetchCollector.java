@@ -92,6 +92,7 @@ public class FetchCollector<K, V> {
         final Fetch<K, V> fetch = Fetch.empty();
         final Queue<CompletedFetch> pausedCompletedFetches = new ArrayDeque<>();
         int recordsRemaining = fetchConfig.maxPollRecords;
+        fetchBuffer.dropPausedDataIfAsked(subscriptions::isPaused, subscriptions::isFetchable);
 
         try {
             while (recordsRemaining > 0) {
@@ -106,6 +107,7 @@ public class FetchCollector<K, V> {
                     if (hasRecordsOfPausedPartition(completedFetch)) {
                         // The position of the partition may still be inside an earlier fetch that was set aside. It
                         // is checked only after the partition is resumed, so this fetch is not taken for a stale one.
+                        completedFetch.setAside(fetchBuffer.needsDecodedRoom());
                         pausedCompletedFetches.add(completedFetch);
                         fetchBuffer.poll();
                         continue;
@@ -150,6 +152,7 @@ public class FetchCollector<K, V> {
                     // when the partition is paused we add the records back to the completedFetches queue instead of draining
                     // them so that they can be returned on a subsequent poll if the partition is resumed at that time
                     log.debug("Skipping fetching records for assigned partition {} because it is paused", nextInLineFetch.partition);
+                    nextInLineFetch.setAside(fetchBuffer.needsDecodedRoom());
                     pausedCompletedFetches.add(nextInLineFetch);
                     fetchBuffer.setNextInLineFetch(null);
                 } else {
@@ -211,6 +214,9 @@ public class FetchCollector<K, V> {
 
                 log.trace("Returning {} fetched records at offset {} for assigned partition {}",
                         partRecords.size(), position, tp);
+
+                if (!partRecords.isEmpty())
+                    fetchBuffer.recordsReturned(tp);
 
                 boolean positionAdvanced = false;
 

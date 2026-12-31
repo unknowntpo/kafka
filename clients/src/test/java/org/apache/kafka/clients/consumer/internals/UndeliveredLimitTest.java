@@ -19,6 +19,7 @@ package org.apache.kafka.clients.consumer.internals;
 import org.apache.kafka.clients.ApiVersions;
 import org.apache.kafka.clients.ClientResponse;
 import org.apache.kafka.clients.Metadata;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.internals.NetworkClientDelegate.UnsentRequest;
 import org.apache.kafka.common.IsolationLevel;
 import org.apache.kafka.common.Node;
@@ -26,6 +27,7 @@ import org.apache.kafka.common.TopicIdPartition;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.compress.Compression;
+import org.apache.kafka.common.errors.DisconnectException;
 import org.apache.kafka.common.internals.ClusterResourceListeners;
 import org.apache.kafka.common.message.FetchResponseData;
 import org.apache.kafka.common.protocol.ApiKeys;
@@ -76,7 +78,7 @@ public class UndeliveredLimitTest {
     private static final int KIB = 1024;
     private static final int SESSION_ID = 123;
     /** 64 KiB for fetched data and 32 KiB for decoded data */
-    private static final UndeliveredLimit LIMIT = new UndeliveredLimit(96 * KIB);
+    private static final long LIMIT = 96 * KIB;
     private static final long FETCHED_LIMIT = 64 * KIB;
     private static final int FETCH_MAX_BYTES = 64 * KIB;
     private static final int PARTITION_MAX_BYTES = 8 * KIB;
@@ -94,15 +96,15 @@ public class UndeliveredLimitTest {
 
     @Test
     public void testTheTwoPartsAddUpToTheLimit() {
-        UndeliveredLimit small = new UndeliveredLimit(96 * KIB);
-        assertEquals(32 * KIB, small.decodedBytes());
-        assertEquals(64 * KIB, small.quotaPerNode(1));
-        assertEquals(16 * KIB, small.quotaPerNode(4));
-
         long mib = 1024 * 1024;
-        UndeliveredLimit large = new UndeliveredLimit(256 * mib);
-        assertEquals(32 * mib, large.decodedBytes());
-        assertEquals(224 * mib, large.quotaPerNode(1));
+        for (long limit : new long[]{96 * KIB, 128 * mib, 256 * mib}) {
+            UndeliveredLimit undelivered = new UndeliveredLimit(limit);
+            long decoded = Math.min(32 * mib, limit / 3);
+            assertTrue(undelivered.decoded().tryReserve(decoded));
+            assertFalse(undelivered.decoded().tryReserve(1));
+            assertEquals(limit - decoded, undelivered.plan(Set.of(0)).quota);
+            assertEquals((limit - decoded) / 4, undelivered.plan(Set.of(0, 1, 2, 3)).quota);
+        }
     }
 
     /** The brokers always have more data than a request asks for, and the application reads nothing. */
@@ -120,7 +122,8 @@ public class UndeliveredLimitTest {
             assertTrue(consumer.fetchedBytes() <= FETCHED_LIMIT, consumer.fetchedBytes() + " bytes wait in round " + round);
         }
         assertTrue(consumer.fetchedBytes() > FETCHED_LIMIT / 2, consumer.fetchedBytes() + " bytes wait");
-        assertEquals(0, consumer.stats().fetchesBeyondLimitCount.get());
+        assertTrue(consumer.stats().chargedPeakBytes.get() <= FETCHED_LIMIT, consumer.stats().chargedPeakBytes + " bytes at the peak");
+        assertEquals(0, consumer.stats().oversizedResponseCount.get());
         consumer.stats().nodeQuotas.values().forEach(node -> {
             assertEquals(FETCHED_LIMIT / 3, node.quotaBytes);
             assertTrue(node.peakBytes > 0 && node.peakBytes <= node.quotaBytes, node.peakBytes + " bytes of one broker");
@@ -144,16 +147,22 @@ public class UndeliveredLimitTest {
         assertEquals(FETCHED_LIMIT - used, consumer.sendFetches().get(0).maxBytes());
     }
 
-    /** The application reads slowly. A fetch is sent only when half of the quota is free, so none asks for little. */
+    /**
+     * Data of paused partitions uses more than half of the quota, and the application reads another one slowly. A fetch
+     * is sent only when half of the quota is free, so the consumer does not send many small fetches.
+     */
     @Test
     public void testNoFetchUntilHalfOfTheQuotaIsFree() {
         Consumer consumer = new Consumer();
-        FullResponseBroker broker = new FullResponseBroker(consumer, 0, partitions(0, 8));
+        PausedHoarder hoarder = new PausedHoarder(consumer, partitions(0, 5));
+        FullResponseBroker broker = new FullResponseBroker(consumer, 0, partitions(0, 6));
         SlowApplication application = new SlowApplication(consumer);
         consumer.start();
+        broker.answer(consumer.sendFetches());
+        hoarder.pause();
 
         int sent = 0;
-        for (int round = 0; round < 300; round++) {
+        for (int round = 0; round < 100; round++) {
             long used = consumer.fetchedBytes();
             Map<Integer, FetchRequest> requests = consumer.sendFetches();
             if (!requests.isEmpty()) {
@@ -165,6 +174,27 @@ public class UndeliveredLimitTest {
             application.readOneRecord();
         }
         assertTrue(sent > 3, sent + " fetches were sent");
+    }
+
+    /** Two responses have data of the same paused partitions. Without the first one, the second one is useless. */
+    @Test
+    public void testLaterDataOfADroppedPartitionIsDroppedToo() {
+        Consumer consumer = new Consumer();
+        PausedHoarder hoarder = new PausedHoarder(consumer, partitions(0, 3));
+        WaitingPartition waiting = new WaitingPartition(consumer, tp(3));
+        FullResponseBroker broker = new FullResponseBroker(consumer, 0, partitions(0, 4));
+        consumer.start();
+        waiting.pause();
+        broker.answer(consumer.sendFetches());
+        broker.answer(consumer.sendFetches());
+        assertEquals(6 * PARTITION_MAX_BYTES, consumer.fetchedBytes());
+        hoarder.pause();
+        waiting.resume();
+
+        assertEquals(Map.of(), consumer.sendFetches());
+        assertEquals(Set.of(), consumer.read(500));
+        assertEquals(6, consumer.stats().pausedDropCount.get());
+        assertEquals(0, consumer.fetchedBytes());
     }
 
     /** (a) One partition always has data. New data of another one waits behind no more than two responses of it. */
@@ -190,9 +220,12 @@ public class UndeliveredLimitTest {
         }
     }
 
-    /** (b) Data of paused partitions uses up the quota. The other partition of the broker still gets a small fetch. */
+    /**
+     * (b) Data of paused partitions uses up the quota, and another partition of the broker needs room. The paused data is
+     * dropped, so the total stays within the limit. After a resume no record is missing.
+     */
     @Test
-    public void testPausedPartitionsDoNotStopTheOthers() {
+    public void testPausedDataIsDroppedWhenAnotherPartitionNeedsRoom() {
         Consumer consumer = new Consumer();
         PausedHoarder hoarder = new PausedHoarder(consumer, partitions(0, 8));
         WaitingPartition waiting = new WaitingPartition(consumer, tp(8));
@@ -204,15 +237,145 @@ public class UndeliveredLimitTest {
         hoarder.pause();
         waiting.resume();
 
+        consumer.takeWakeup();
+        assertEquals(Map.of(), consumer.sendFetches(), "there is no room yet");
+        assertTrue(consumer.takeWakeup(), "the application thread is asked to drop data");
+        assertEquals(Set.of(), consumer.read(500));
+        long dropped = consumer.stats().pausedDropCount.get();
+        assertEquals(8, dropped);
+        assertTrue(consumer.stats().pausedDropBytes.get() > FETCHED_LIMIT - PARTITION_MAX_BYTES);
         for (int round = 1; round <= 5; round++) {
             Map<Integer, FetchRequest> requests = consumer.sendFetches();
             assertEquals(Set.of(0), requests.keySet(), "no fetch in round " + round);
-            assertEquals(PARTITION_MAX_BYTES, requests.get(0).maxBytes());
-            assertEquals(round, consumer.stats().fetchesBeyondLimitCount.get());
+            assertTrue(requests.get(0).maxBytes() >= FETCHED_LIMIT / 2);
             broker.answer(requests);
-            // It is sent only once: its data can be returned, so the consumer waits for that.
-            assertEquals(Map.of(), consumer.sendFetches());
             waiting.readAll();
+        }
+        assertEquals(dropped, consumer.stats().pausedDropCount.get());
+
+        hoarder.resume();
+        for (int round = 0; round < 5; round++) {
+            broker.answer(consumer.sendFetches());
+            consumer.read(500);
+        }
+        hoarder.partitions.forEach(tp -> assertTrue(consumer.nextOffsets.get(tp) > 0, tp + " was not read"));
+        assertTrue(consumer.stats().chargedPeakBytes.get() <= FETCHED_LIMIT);
+    }
+
+    /** Paused data that is not in the way stays, so it is not fetched again. */
+    @Test
+    public void testPausedDataStaysWhileThereIsRoom() {
+        Consumer consumer = new Consumer();
+        PausedHoarder hoarder = new PausedHoarder(consumer, partitions(0, 2));
+        WaitingPartition waiting = new WaitingPartition(consumer, tp(2));
+        FullResponseBroker broker = new FullResponseBroker(consumer, 0, partitions(0, 3));
+        consumer.start();
+        waiting.pause();
+        broker.answer(consumer.sendFetches());
+        hoarder.pause();
+        waiting.resume();
+
+        for (int round = 0; round < 20; round++) {
+            broker.answer(consumer.sendFetches());
+            waiting.readAll();
+        }
+        assertEquals(0, consumer.stats().pausedDropCount.get());
+        hoarder.resume();
+        assertEquals(Set.of(tp(0), tp(1)), consumer.read(500));
+    }
+
+    /**
+     * The application reads its partitions in turn and pauses the others, and it pauses each one before its data has
+     * arrived. All the data together does not fit. Still each partition gets its turn, and the drops do not go on without
+     * a record in between.
+     */
+    @Test
+    public void testDropsDoNotRepeatWithoutProgress() {
+        Consumer consumer = new Consumer();
+        ImpatientApplication application = new ImpatientApplication(consumer,
+                List.of(partitions(0, 6), partitions(6, 12), partitions(12, 18), partitions(18, 24)));
+        FullResponseBroker broker = new FullResponseBroker(consumer, 0, partitions(0, 24));
+        consumer.start();
+
+        int turnsWithoutRecords = 0;
+        for (int turn = 0; turn < 200; turn++) {
+            turnsWithoutRecords = application.takeTurn(broker) ? 0 : turnsWithoutRecords + 1;
+            assertTrue(turnsWithoutRecords < 12, "no records in " + turnsWithoutRecords + " turns, dropped "
+                    + consumer.stats().pausedDropCount + " fetches");
+        }
+        assertTrue(consumer.stats().pausedDropCount.get() > 0, "this test needs drops");
+        assertTrue(consumer.stats().chargedPeakBytes.get() <= FETCHED_LIMIT);
+    }
+
+    /** One partition of a response is not read. It keeps the whole response, so the whole response counts. */
+    @Test
+    public void testOneSmallPartKeepsTheWholeResponseCounted() {
+        Consumer consumer = new Consumer();
+        PausedHoarder hoarder = new PausedHoarder(consumer, partitions(0, 1));
+        FullResponseBroker broker = new FullResponseBroker(consumer, 0, partitions(0, 4));
+        consumer.start();
+        broker.answer(consumer.sendFetches());
+        long response = consumer.fetchedBytes();
+        hoarder.pause();
+
+        assertEquals(Set.copyOf(partitions(1, 4)), consumer.read(500));
+        assertEquals(response, consumer.fetchedBytes());
+        hoarder.resume();
+        assertEquals(Set.of(tp(0)), consumer.read(500));
+        assertEquals(0, consumer.fetchedBytes());
+    }
+
+    /** A broker returns a batch that is larger than the request allows. That is counted, and it can be read. */
+    @Test
+    public void testOneBatchThatIsTooLargeIsCounted() {
+        Consumer consumer = new Consumer();
+        HugeBatchBroker broker = new HugeBatchBroker(consumer, tp(0));
+        consumer.start();
+        broker.answer(consumer.sendFetches());
+
+        assertEquals(1, consumer.stats().oversizedResponseCount.get());
+        assertEquals(consumer.fetchedBytes() - FETCHED_LIMIT, consumer.stats().oversizedResponseBytes.get());
+        assertEquals(Map.of(), consumer.sendFetches());
+        assertEquals(Set.of(tp(0)), consumer.read(2));
+        assertEquals(Set.of(0), consumer.sendFetches().keySet());
+    }
+
+    /** Data of one broker uses the whole limit. Then partitions of a second one are added. The total does not grow. */
+    @Test
+    public void testAnotherBrokerDoesNotRaiseTheTotal() {
+        Consumer consumer = new Consumer();
+        FullResponseBroker first = new FullResponseBroker(consumer, 0, partitions(0, 8));
+        FullResponseBroker second = new FullResponseBroker(consumer, 1, partitions(8, 16));
+        PausedHoarder partitionsOfSecond = new PausedHoarder(consumer, partitions(8, 16));
+        consumer.start();
+        partitionsOfSecond.pause();
+        first.answer(consumer.sendFetches());
+        assertEquals(FETCHED_LIMIT, consumer.fetchedBytes());
+        partitionsOfSecond.resume();
+
+        int fetchesFromSecond = 0;
+        for (int round = 0; round < 20; round++) {
+            Map<Integer, FetchRequest> requests = consumer.sendFetches();
+            fetchesFromSecond += requests.containsKey(1) ? 1 : 0;
+            first.answer(requests);
+            second.answer(requests);
+            consumer.read(4);
+        }
+        assertTrue(fetchesFromSecond > 0);
+        assertTrue(consumer.stats().chargedPeakBytes.get() <= FETCHED_LIMIT, consumer.stats().chargedPeakBytes + " bytes at the peak");
+    }
+
+    /** A request that fails gives its room back. */
+    @Test
+    public void testFailedRequestGivesItsRoomBack() {
+        Consumer consumer = new Consumer();
+        BrokenBroker broker = new BrokenBroker(consumer, tp(0));
+        consumer.start();
+        for (int round = 0; round < 3; round++) {
+            assertEquals(FETCHED_LIMIT, consumer.sendFetches().get(0).maxBytes(), "in round " + round);
+            assertEquals(FETCHED_LIMIT, consumer.stats().chargedBytes.get());
+            broker.disconnect();
+            assertEquals(0, consumer.stats().chargedBytes.get());
         }
     }
 
@@ -235,7 +398,7 @@ public class UndeliveredLimitTest {
             greedyBroker.answer(requests);
             quietBroker.answer(requests);
         }
-        assertEquals(0, consumer.stats().fetchesBeyondLimitCount.get());
+        assertEquals(0, consumer.stats().pausedDropCount.get());
     }
 
     /**
@@ -293,7 +456,9 @@ public class UndeliveredLimitTest {
     /** The parts of a consumer that send fetches and return records, without threads. */
     private static final class Consumer {
         final ConsumerSubscriptionState subscriptions = new ConsumerSubscriptionState(new LogContext(), AutoOffsetResetStrategy.EARLIEST);
-        final FetchBuffer buffer = new FetchBuffer(new LogContext(), LIMIT);
+        final FetchBuffer buffer = new FetchBuffer(new LogContext(), new UndeliveredLimit(LIMIT));
+        /** Where the application is in each partition. */
+        final Map<TopicPartition, Long> nextOffsets = new HashMap<>();
         final Map<TopicPartition, Node> leaders = new LinkedHashMap<>();
         private final Map<Integer, UnsentRequest> inFlight = new HashMap<>();
         private final MockTime time = new MockTime();
@@ -339,14 +504,20 @@ public class UndeliveredLimitTest {
                     false, null, null, response));
         }
 
-        /** Returns the partitions of the records that {@code poll()} would return. */
+        /** Returns the partitions of the records that {@code poll()} would return. No record may be missing. */
         Set<TopicPartition> read(int maxPollRecords) {
-            return new FetchCollector<>(new LogContext(), metadata, subscriptions, config(maxPollRecords), deserializers,
-                    metrics, time).collectFetch(buffer).records().keySet();
+            Map<TopicPartition, List<ConsumerRecord<byte[], byte[]>>> records = new FetchCollector<>(new LogContext(), metadata,
+                    subscriptions, config(maxPollRecords), deserializers, metrics, time).collectFetch(buffer).records();
+            records.forEach((tp, list) -> list.forEach(record -> {
+                assertEquals(nextOffsets.getOrDefault(tp, 0L), record.offset(), "next record of " + tp);
+                nextOffsets.put(tp, record.offset() + 1);
+            }));
+            return records.keySet();
         }
 
+        /** The bytes of the responses that something still keeps. */
         long fetchedBytes() {
-            return buffer.bytesByNode().values().stream().mapToLong(Long::longValue).sum();
+            return buffer.stats().nodeQuotas.values().stream().mapToLong(node -> node.usedBytes).sum();
         }
 
         FetchBufferStats stats() {
@@ -397,6 +568,39 @@ public class UndeliveredLimitTest {
             buffer.flip();
             return new FetchResponseData.PartitionData().setPartitionIndex(tp.partition()).setHighWatermark(Long.MAX_VALUE)
                     .setRecords(MemoryRecords.readableRecords(buffer));
+        }
+    }
+
+    /** Its next batch is always larger than what the consumer may ask for. */
+    private static final class HugeBatchBroker {
+        private final Consumer consumer;
+
+        HugeBatchBroker(Consumer consumer, TopicPartition partition) {
+            this.consumer = consumer;
+            consumer.leaders.put(partition, new Node(0, "host", 9092));
+        }
+
+        void answer(Map<Integer, FetchRequest> requests) {
+            LinkedHashMap<TopicIdPartition, FetchResponseData.PartitionData> data = new LinkedHashMap<>();
+            requests.get(0).fetchData(Map.of(TOPIC_ID, TOPIC)).forEach((tp, asked) -> data.put(tp,
+                    new FetchResponseData.PartitionData().setPartitionIndex(tp.partition()).setHighWatermark(Long.MAX_VALUE)
+                            .setRecords(MemoryRecords.withRecords(asked.fetchOffset, Compression.NONE,
+                                    new SimpleRecord(new byte[(int) FETCHED_LIMIT + KIB])))));
+            consumer.receive(0, Errors.NONE, INVALID_SESSION_ID, data);
+        }
+    }
+
+    /** Closes the connection in place of an answer. */
+    private static final class BrokenBroker {
+        private final Consumer consumer;
+
+        BrokenBroker(Consumer consumer, TopicPartition partition) {
+            this.consumer = consumer;
+            consumer.leaders.put(partition, new Node(0, "host", 9092));
+        }
+
+        void disconnect() {
+            consumer.inFlight.remove(0).handler().onFailure(0, new DisconnectException());
         }
     }
 
@@ -504,7 +708,40 @@ public class UndeliveredLimitTest {
         }
     }
 
-    /** Partitions that the application pauses while their data waits. It never resumes them. */
+    /** Resumes one group of partitions, polls once, and pauses them again, whether data has arrived or not. */
+    private static final class ImpatientApplication {
+        private final Consumer consumer;
+        private final List<List<TopicPartition>> groups;
+        private int turn;
+
+        ImpatientApplication(Consumer consumer, List<List<TopicPartition>> groups) {
+            this.consumer = consumer;
+            this.groups = groups;
+        }
+
+        /** Returns whether it got records. */
+        boolean takeTurn(FullResponseBroker broker) {
+            for (int i = 0; i < groups.size(); i++) {
+                if (i == turn % groups.size())
+                    groups.get(i).forEach(consumer.subscriptions::resume);
+                else
+                    groups.get(i).forEach(consumer.subscriptions::pause);
+            }
+            turn++;
+            Set<TopicPartition> read = consumer.read(5);
+            Map<Integer, FetchRequest> requests = consumer.sendFetches();
+            if (requests.isEmpty() && read.isEmpty()) {
+                // the poll goes on after the wakeup
+                consumer.read(5);
+                requests = consumer.sendFetches();
+            }
+            groups.forEach(group -> group.forEach(consumer.subscriptions::pause));
+            broker.answer(requests);
+            return !read.isEmpty();
+        }
+    }
+
+    /** Partitions that the application pauses while their data waits. */
     private static final class PausedHoarder {
         private final Consumer consumer;
         private final List<TopicPartition> partitions;
@@ -516,6 +753,10 @@ public class UndeliveredLimitTest {
 
         void pause() {
             partitions.forEach(consumer.subscriptions::pause);
+        }
+
+        void resume() {
+            partitions.forEach(consumer.subscriptions::resume);
         }
     }
 

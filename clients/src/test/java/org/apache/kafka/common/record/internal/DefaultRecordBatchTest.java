@@ -526,6 +526,20 @@ public class DefaultRecordBatchTest {
     }
 
     @Test
+    public void testReusingIteratorStaysWithinTheArrayBound() {
+        MemoryRecords records = MemoryRecords.withRecords(RecordBatch.MAGIC_VALUE_V2, 0L,
+                Compression.lz4().build(), TimestampType.CREATE_TIME, new SimpleRecord(1L, null, new byte[100_000]));
+        DefaultRecordBatch batch = new DefaultRecordBatch(records.buffer());
+        assertTrue(batch.sizeInBytes() < 10_000);
+
+        assertNull(batch.reusingIterator(BufferSupplier.create(), null, 50_000));
+        try (DefaultRecordBatch.ReusingRecordIterator iterator = batch.reusingIterator(BufferSupplier.create(), null, 150_000)) {
+            assertEquals(100_000, iterator.next().valueSize());
+            assertTrue(iterator.decompressionArray().length <= 150_000);
+        }
+    }
+
+    @Test
     public void testReusingIteratorDecompressesIntoTheGivenArray() {
         MemoryRecords records = MemoryRecords.withRecords(RecordBatch.MAGIC_VALUE_V2, 0L,
                 Compression.lz4().build(), TimestampType.CREATE_TIME,

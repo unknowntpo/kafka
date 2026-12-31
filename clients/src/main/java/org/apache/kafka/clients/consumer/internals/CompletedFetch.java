@@ -72,6 +72,16 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class CompletedFetch {
 
     private static final long RESERVE_STEP_BYTES = 64 * 1024;
+    /**
+     * An estimate of the memory that a decoded record needs beside its key and value, with 64-bit pointers that are
+     * compressed: the ConsumerRecord (72 bytes), its RecordHeaders (24), the headers and the padding of two arrays (40),
+     * and its places in the lists of this class.
+     */
+    static final int RECORD_OVERHEAD_BYTES = 160;
+    /** The same for each header of a record. */
+    static final int HEADER_OVERHEAD_BYTES = 160;
+    /** A batch that is larger than this when it is decompressed is read as a stream, not into one array. */
+    static final int MAX_DECOMPRESSION_ARRAY_BYTES = 1024 * 1024;
 
     final TopicPartition partition;
     final FetchResponseData.PartitionData partitionData;
@@ -79,9 +89,9 @@ public class CompletedFetch {
     private final Logger log;
     private final ConsumerSubscriptionState subscriptions;
     private final BufferSupplier decompressionBufferSupplier;
-    private final Iterator<? extends RecordBatch> batches;
+    private Iterator<? extends RecordBatch> batches;
     private final Set<Long> abortedProducerIds;
-    private final PriorityQueue<FetchResponseData.AbortedTransaction> abortedTransactions;
+    private PriorityQueue<FetchResponseData.AbortedTransaction> abortedTransactions;
     private final FetchMetricsAggregator metricAggregator;
 
     private int recordsRead;
@@ -112,10 +122,12 @@ public class CompletedFetch {
     private static final int APP = 3;
     private static final int DROPPED = 4;
     private final AtomicInteger owner = new AtomicInteger(IDLE);
-    // The broker that sent this fetch
-    private int nodeId = -1;
-    // Where this fetch is counted for measurements. Null until it is in a fetch buffer.
-    private volatile FetchBufferStats.BufferedFetch counted;
+    // The response that this fetch is a part of. Null until it is known.
+    private volatile FetchedResponse response;
+    // True until this fetch has released its part of the response
+    private boolean holdsResponse;
+    // Null until this fetch is in a fetch buffer
+    private volatile FetchBufferStats stats;
     // Removes this fetch from the queue of the decoder threads. Null if it was never queued.
     private volatile Runnable queuedDecodeCancellation;
     // Called when a running decode is done. Null if nobody waits for it.
@@ -127,8 +139,12 @@ public class CompletedFetch {
     private int predecodedPagePos;
     // The number of records that the decoder decoded
     private int predecodedCount;
-    // predecodedBytes[i] is the value of bytesRead after the decoder decoded its record number i
+    // predecodedBytes[i] is the value of bytesRead after the decoder decoded its record number i, and
+    // predecodedMemory[i] is the value of decodedMemory
     private int[] predecodedBytes;
+    private int[] predecodedMemory;
+    // The estimated memory of all records that the decoder decoded
+    private int decodedMemory;
     // The bytes reserved for the predecoded records that were not handed out yet
     private long reservedBytes;
     private DecodedBytesLimit decodedBytesLimit;
@@ -216,18 +232,26 @@ public class CompletedFetch {
         return appLastEpoch;
     }
 
-    /** Called once, before the fetch is shared with other threads. */
-    void setNodeId(int nodeId) {
-        this.nodeId = nodeId;
+    /**
+     * Makes this fetch a part of the response. The part is released when nothing reads this fetch any more. Called
+     * once, before the fetch is shared with other threads.
+     */
+    void setResponse(FetchedResponse response) {
+        synchronized (this) {
+            this.response = response;
+            this.holdsResponse = true;
+        }
     }
 
-    int nodeId() {
-        return nodeId;
+    FetchedResponse response() {
+        return response;
     }
 
-    /** Counts this fetch until it is drained. Called once, before the fetch is shared with other threads. */
-    void countIn(FetchBufferStats stats) {
-        this.counted = new FetchBufferStats.BufferedFetch(stats, sizeInBytes);
+    /** Called before the fetch is shared with other threads. A fetch without a response gets one of its own. */
+    void countIn(UndeliveredLimit limit) {
+        this.stats = limit.stats();
+        if (response == null)
+            setResponse(limit.received(-1, sizeInBytes, 1));
     }
 
     boolean isInitialized() {
@@ -285,8 +309,6 @@ public class CompletedFetch {
         if (!isConsumed) {
             // Set first, so that a running decode stops at the next record.
             this.isConsumed = true;
-            if (counted != null)
-                counted.remove();
             while (!takeOwnership()) {
                 if (owner.compareAndSet(DECODING, DROPPED)) {
                     // no record of a fetch that is still being decoded was handed out
@@ -317,6 +339,8 @@ public class CompletedFetch {
     private void dropPredecoded() {
         predecoded = null;
         predecodedBytes = null;
+        predecodedMemory = null;
+        decodedMemory = 0;
         predecodedCount = 0;
         releaseReservedBytes(reservedBytes);
     }
@@ -326,8 +350,8 @@ public class CompletedFetch {
         if (bytes > 0) {
             reservedBytes -= bytes;
             decodedBytesLimit.release(bytes);
-            if (counted != null)
-                counted.stats.removeUndelivered(bytes);
+            if (stats != null)
+                stats.removeDecoded(bytes);
         }
     }
 
@@ -413,7 +437,7 @@ public class CompletedFetch {
             if (predecodedCount == 0)
                 predecoded = null;
             // what was reserved but not used
-            releaseReservedBytes(reservedBytes - bytesRead);
+            releaseReservedBytes(reservedBytes - decodedMemory);
             // hands the decode state to the application thread
             if (owner.compareAndSet(DECODING, DONE)) {
                 Runnable listener = decodeDoneListener;
@@ -445,6 +469,51 @@ public class CompletedFetch {
         decompressionArray = null;
     }
 
+    /**
+     * Called on the application thread when it sets this fetch aside, because the partition is paused. The partition
+     * may stay paused for long, so this fetch gives up the memory that it can get back without a new fetch: the array
+     * of the batch that is read, and the decoded records if other partitions need their room.
+     */
+    void setAside(boolean decodedRoomNeeded) {
+        int current = owner.get();
+        if (isConsumed || (current != DONE && current != APP))
+            return;
+        if (predecoded == null) {
+            if (records != null)
+                closeUnfinishedBatch();
+        } else if (decodedRoomNeeded) {
+            undecode();
+        }
+    }
+
+    // Goes back to the position of the application thread, which then decodes the records that were not handed out.
+    private void undecode() {
+        if (stats != null)
+            stats.pausedUndecodeCount.incrementAndGet();
+        if (records != null) {
+            records.close();
+            records = null;
+        }
+        recordsRead = predecodedPos;
+        bytesRead = predecodedPos == 0 ? 0 : predecodedBytes[predecodedPos - 1];
+        predecodedPos = 0;
+        predecodedPagePos = 0;
+        dropPredecoded();
+        batches = FetchResponse.recordsOrFail(partitionData).batches().iterator();
+        abortedProducerIds.clear();
+        abortedTransactions = abortedTransactions(partitionData);
+        currentBatch = null;
+        lastRecord = null;
+        decompressionArray = null;
+        reopenCurrentBatch = false;
+        cachedRecordException = null;
+        deferredException = null;
+        corruptLastRecord = false;
+        exhausted = false;
+        nextFetchOffset = appNextFetchOffset;
+        lastEpoch = appLastEpoch;
+    }
+
     // Called by the application thread when it owns the decode state.
     private void syncAppView() {
         appNextFetchOffset = nextFetchOffset;
@@ -462,11 +531,16 @@ public class CompletedFetch {
      */
     private void releaseResponse() {
         ReceiveBufferPool.Lease lease;
+        boolean held;
         // Under a lock, so that the part is released only once, whatever thread drains this fetch.
         synchronized (this) {
             lease = receiveLease;
             receiveLease = null;
+            held = holdsResponse;
+            holdsResponse = false;
         }
+        if (held)
+            response.release();
         if (lease != null) {
             if (!responseReusable)
                 lease.taint();
@@ -556,10 +630,14 @@ public class CompletedFetch {
                         log.debug("Skipping aborted record batch from partition {} with producerId {} and " +
                                         "offsets {} to {}",
                                 partition, producerId, currentBatch.baseOffset(), currentBatch.lastOffset());
-                        nextFetchOffset = currentBatch.nextOffset();
+                        nextFetchOffset = Math.max(nextFetchOffset, currentBatch.nextOffset());
                         continue;
                     }
                 }
+
+                // Only after undecode() there are batches of which all records were handed out.
+                if (currentBatch.lastOffset() < nextFetchOffset)
+                    continue;
 
                 openCurrentBatch(bufferSupplier);
             } else {
@@ -584,10 +662,11 @@ public class CompletedFetch {
     private void openCurrentBatch(BufferSupplier bufferSupplier) {
         // For magic v2 data batches, read the records without creating any object for each record
         if (reuseRecords && currentBatch instanceof DefaultRecordBatch && !currentBatch.isControlBatch()) {
-            records = ((DefaultRecordBatch) currentBatch).reusingIterator(bufferSupplier, decompressionArray);
+            records = ((DefaultRecordBatch) currentBatch).reusingIterator(bufferSupplier, decompressionArray, MAX_DECOMPRESSION_ARRAY_BYTES);
             // the iterator owns the array until it is closed
             decompressionArray = null;
-        } else {
+        }
+        if (records == null) {
             // The records of this iterator, and their headers, may point into the response.
             responseMayBeReferenced = true;
             records = currentBatch.streamingIterator(bufferSupplier);
@@ -615,9 +694,9 @@ public class CompletedFetch {
             if (maxRecords <= 0)
                 return Collections.emptyList();
             List<ConsumerRecord<K, V>> records = takePredecoded(maxRecords);
-            int bytesBefore = predecodedPos == 0 ? 0 : predecodedBytes[predecodedPos - 1];
+            int memoryBefore = predecodedPos == 0 ? 0 : predecodedMemory[predecodedPos - 1];
             predecodedPos += records.size();
-            releaseReservedBytes(predecodedBytes[predecodedPos - 1] - bytesBefore);
+            releaseReservedBytes(predecodedMemory[predecodedPos - 1] - memoryBefore);
             if (predecodedPos < predecodedCount) {
                 ConsumerRecord<K, V> last = records.get(records.size() - 1);
                 appNextFetchOffset = last.offset() + 1;
@@ -632,8 +711,8 @@ public class CompletedFetch {
         try {
             return decode(fetchConfig, deserializers, decompressionBufferSupplier, maxRecords, false, new ArrayList<>());
         } finally {
-            if (counted != null)
-                counted.stats.applicationDecodedBytes.addAndGet(bytesRead - bytesBefore);
+            if (stats != null)
+                stats.applicationDecodedBytes.addAndGet(bytesRead - bytesBefore);
             // A drained fetch keeps the position the application thread had, not where a decoder stopped.
             if (!isConsumed)
                 syncAppView();
@@ -663,33 +742,49 @@ public class CompletedFetch {
             predecoded.addLast(page);
         }
         page.add(record);
-        if (predecodedBytes == null)
+        if (predecodedBytes == null) {
             predecodedBytes = new int[64];
-        else if (predecodedCount == predecodedBytes.length)
+            predecodedMemory = new int[64];
+        } else if (predecodedCount == predecodedBytes.length) {
             predecodedBytes = Arrays.copyOf(predecodedBytes, predecodedCount * 2);
-        predecodedBytes[predecodedCount++] = bytesRead;
+            predecodedMemory = Arrays.copyOf(predecodedMemory, predecodedCount * 2);
+        }
+        predecodedBytes[predecodedCount] = bytesRead;
+        predecodedMemory[predecodedCount++] = decodedMemory;
     }
 
     // Only a decoder thread reserves. It does so in larger steps, because all decoder threads share the limit.
     private boolean reserveFor(Record record, boolean quiet) {
         if (!quiet)
             return true;
-        long missing = (long) bytesRead + record.sizeInBytes() - reservedBytes;
+        long missing = decodedMemory + memoryOf(record) - reservedBytes;
         if (missing <= 0)
             return true;
         long step = Math.max(missing, RESERVE_STEP_BYTES);
         if (!decodedBytesLimit.tryReserve(step)) {
             step = missing;
             if (!decodedBytesLimit.tryReserve(step)) {
-                if (counted != null)
-                    counted.stats.decodedLimitCount.incrementAndGet();
+                if (stats != null)
+                    stats.decodedLimitCount.incrementAndGet();
                 return false;
             }
         }
         reservedBytes += step;
-        if (counted != null)
-            counted.stats.addUndelivered(step);
+        if (stats != null)
+            stats.addDecoded(step);
         return true;
+    }
+
+    /**
+     * An estimate of the memory that the record needs when it is decoded. The headers of a record point into the array
+     * that its batch was decompressed into, so the part of the record in that array counts too, with some unused space.
+     */
+    static long memoryOf(Record record) {
+        int headers = record.headers().length;
+        long recordBytes = record.sizeInBytes();
+        if (headers > 0)
+            recordBytes += recordBytes * 3 / 2;
+        return recordBytes + RECORD_OVERHEAD_BYTES + (long) headers * HEADER_OVERHEAD_BYTES;
     }
 
     /**
@@ -734,9 +829,10 @@ public class CompletedFetch {
                 recordsRead++;
                 bytesRead += lastRecord.sizeInBytes();
                 nextFetchOffset = lastRecord.offset() + 1;
-                if (quiet)
+                if (quiet) {
+                    decodedMemory += (int) memoryOf(lastRecord);
                     addPredecoded(record, fetchConfig.maxPollRecords);
-                else
+                } else
                     records.add(record);
                 // In some cases, the deserialization may have thrown an exception and the retry may succeed,
                 // we allow user to move forward in this case.
