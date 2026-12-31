@@ -36,10 +36,10 @@ import java.util.Set;
  *         that uses up its quota stops only itself.</li>
  * </ul>
  *
- * <p>A request asks for no more than half of the quota, so the next response fits while the application still reads
+ * <p>A request asks for {@code fetch.max.bytes}, but for no more than half of the quota, so the next response fits while the application still reads
  * the last one. A broker gets a fetch only when that much is free, so the consumer does not send many small fetches when
- * it is near the limit. If data of paused partitions is in the way of a partition that the application
- * wants to read, the application thread drops it, see {@link FetchBuffer#dropPausedDataIfAsked}.
+ * it is near the limit. If data of paused partitions, or data that will never be returned, is in the way of a partition
+ * that the application wants to read, the application thread drops it, see {@link FetchBuffer#dropDataIfAsked}.
  *
  * <p>There is one exception: a broker returns the first batch even if it is larger than what the request asked for.
  * Otherwise the partition could never go on. {@link FetchBufferStats#oversizedResponseCount} counts these responses.
@@ -57,6 +57,8 @@ final class UndeliveredLimit {
     // The responses that are not used up and the requests that are not answered, of all brokers. Guarded by this.
     private long totalBytes;
     private long nextSequence;
+    // What the next fetch of each broker asks for, as it was planned last. Guarded by this.
+    private int bytesPerFetch;
 
     /**
      * @param limit the most bytes that wait. With 0 or less there is no limit.
@@ -90,17 +92,20 @@ final class UndeliveredLimit {
      * Starts to plan the next fetches.
      *
      * @param brokers the brokers of the partitions that can be fetched
+     * @param fetchMaxBytes the most bytes that the application allows for one fetch
      */
-    synchronized Plan plan(Set<Integer> brokers) {
+    synchronized Plan plan(Set<Integer> brokers, int fetchMaxBytes) {
         Set<Integer> all = new HashSet<>(brokers);
         stats.nodeQuotas.forEach((node, use) -> {
             if (use.usedBytes + use.reservedBytes > 0)
                 all.add(node);
         });
-        long quota = fetchedBytes / Math.max(1, all.size());
+        // At least 1, because a fetch for 0 bytes would always fit. The broker returns one batch in any case.
+        long quota = Math.max(1, fetchedBytes / Math.max(1, all.size()));
+        bytesPerFetch = (int) Math.max(1, Math.min(quota / 2, fetchMaxBytes));
         all.forEach(this::use);
         stats.nodeQuotas.forEach((node, use) -> use.quotaBytes = all.contains(node) ? quota : 0);
-        return new Plan(quota);
+        return new Plan();
     }
 
     /** Counts a request that is about to be sent. */
@@ -140,7 +145,10 @@ final class UndeliveredLimit {
 
     /** Called once for each response, when nothing keeps it any more. */
     synchronized void released(FetchedResponse response) {
-        use(response.node).usedBytes -= response.bytes;
+        NodeQuota use = use(response.node);
+        use.usedBytes -= response.bytes;
+        if (response.dropping)
+            use.droppingBytes -= response.bytes;
         add(response.node, -response.bytes);
         stats.removeUndelivered(response.bytes);
     }
@@ -156,50 +164,66 @@ final class UndeliveredLimit {
         stats.addCharged(bytes);
     }
 
+    /**
+     * Returns what must be freed before these brokers get a fetch, by the broker whose data is in the way. It is the
+     * broker itself, or the brokers that use more than their quota since the number of brokers has grown. Data that is
+     * being dropped already counts as free.
+     */
+    synchronized Map<Integer, Long> bytesToFree(Set<Integer> brokers) {
+        Map<Integer, Long> bytes = new HashMap<>();
+        long dropping = 0;
+        for (NodeQuota use : stats.nodeQuotas.values())
+            dropping += use.droppingBytes;
+        long missingOfTotal = 0;
+        for (int node : brokers) {
+            NodeQuota use = use(node);
+            long missing = bytesPerFetch - freeOfQuota(use) - use.droppingBytes;
+            if (missing > 0)
+                bytes.put(node, missing);
+            missingOfTotal += bytesPerFetch;
+        }
+        missingOfTotal -= fetchedBytes - totalBytes + dropping;
+        for (long freed : bytes.values())
+            missingOfTotal -= freed;
+        for (Map.Entry<Integer, NodeQuota> entry : stats.nodeQuotas.entrySet()) {
+            NodeQuota use = entry.getValue();
+            long overQuota = use.usedBytes - use.droppingBytes - use.quotaBytes - bytes.getOrDefault(entry.getKey(), 0L);
+            long toFree = Math.min(overQuota, missingOfTotal);
+            if (toFree > 0) {
+                bytes.merge(entry.getKey(), toFree, Long::sum);
+                missingOfTotal -= toFree;
+            }
+        }
+        return bytes;
+    }
+
+    /** Called when all parts of the response are being dropped. A decoder thread may keep it for a moment. */
+    synchronized void dropping(FetchedResponse response) {
+        if (!response.dropping) {
+            response.dropping = true;
+            use(response.node).droppingBytes += response.bytes;
+        }
+    }
+
+    private static long freeOfQuota(NodeQuota use) {
+        return use.quotaBytes - use.usedBytes - use.reservedBytes;
+    }
+
     /** The fetches that the network thread is about to send in one go. */
     final class Plan {
-        private final long bytesPerFetch;
         private long plannedBytes;
-
-        private Plan(long quota) {
-            this.bytesPerFetch = quota / 2;
-        }
 
         /**
          * @return the most bytes that the next fetch of the broker asks for, or 0 if it gets no fetch now
          */
-        int maxBytes(int node, FetchConfig fetchConfig) {
+        int maxBytes(int node) {
             synchronized (UndeliveredLimit.this) {
-                long free = Math.min(freeOfQuota(node), fetchedBytes - totalBytes - plannedBytes);
+                long free = Math.min(freeOfQuota(use(node)), fetchedBytes - totalBytes - plannedBytes);
                 if (free < bytesPerFetch)
                     return 0;
-                int maxBytes = (int) Math.max(1, Math.min(bytesPerFetch, fetchConfig.maxBytes));
-                plannedBytes += maxBytes;
-                return maxBytes;
+                plannedBytes += bytesPerFetch;
+                return bytesPerFetch;
             }
-        }
-
-        /**
-         * Returns what must be freed before the broker gets a fetch, by the broker whose data is in the way. It is
-         * the broker itself, or the brokers that use more than their quota since the number of brokers has grown.
-         */
-        Map<Integer, Long> bytesToFree(int node) {
-            synchronized (UndeliveredLimit.this) {
-                long missing = bytesPerFetch - freeOfQuota(node);
-                if (missing > 0)
-                    return Map.of(node, missing);
-                Map<Integer, Long> bytes = new HashMap<>();
-                stats.nodeQuotas.forEach((other, use) -> {
-                    if (use.usedBytes > use.quotaBytes)
-                        bytes.put(other, use.usedBytes - use.quotaBytes);
-                });
-                return bytes;
-            }
-        }
-
-        private long freeOfQuota(int node) {
-            NodeQuota use = use(node);
-            return use.quotaBytes - use.usedBytes - use.reservedBytes;
         }
     }
 }

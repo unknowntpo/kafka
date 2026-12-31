@@ -30,6 +30,8 @@ final class FetchedResponse {
     final long sequence;
     private final UndeliveredLimit limit;
     private final AtomicInteger parts;
+    /** True if its parts are being dropped to make room. Guarded by the limit. */
+    boolean dropping;
 
     FetchedResponse(UndeliveredLimit limit, int node, long bytes, long sequence, int parts) {
         this.limit = limit;

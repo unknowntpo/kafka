@@ -381,7 +381,7 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
         if (!isCompressed()) {
             ByteBuffer records = this.buffer.duplicate();
             records.position(RECORDS_OFFSET);
-            return new ReusingRecordIterator(records, null, null);
+            return new ReusingRecordIterator(records, null, null, maxArrayBytes);
         }
         byte[] out = decompressionArray != null ? decompressionArray
                 : new byte[(int) Math.min(maxArrayBytes, Math.max(1024L, 4L * sizeInBytes()))];
@@ -391,7 +391,7 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
             while (true) {
                 if (size == out.length) {
                     if (out.length >= maxArrayBytes)
-                        return new ReusingRecordIterator(ByteBuffer.wrap(out, 0, size), out, in);
+                        return new ReusingRecordIterator(ByteBuffer.wrap(out, 0, size), out, in, maxArrayBytes);
                     out = Arrays.copyOf(out, (int) Math.min(maxArrayBytes, 2L * out.length));
                 }
                 int read = in.read(out, size, out.length - size);
@@ -411,7 +411,7 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
         } catch (IOException e) {
             throw new KafkaException("Failed to decompress record stream", e);
         }
-        return new ReusingRecordIterator(ByteBuffer.wrap(out, 0, size), out, null);
+        return new ReusingRecordIterator(ByteBuffer.wrap(out, 0, size), out, null, maxArrayBytes);
     }
 
     @Override
@@ -679,19 +679,22 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
         private byte[] decompressionArray;
         // The rest of the records that are not in the buffer yet, or null if the buffer has all
         private final InputStream rest;
+        private final int maxArrayBytes;
         private final ReusableRecord record;
         private boolean readHeaders;
 
-        private ReusingRecordIterator(ByteBuffer buffer, byte[] decompressionArray, InputStream rest) {
+        private ReusingRecordIterator(ByteBuffer buffer, byte[] decompressionArray, InputStream rest, int maxArrayBytes) {
             super();
             this.buffer = buffer;
             this.decompressionArray = decompressionArray;
             this.rest = rest;
+            this.maxArrayBytes = maxArrayBytes;
             this.record = new ReusableRecord(buffer);
         }
 
         /**
-         * The array the batch was decompressed into, or null if the batch is not compressed. After the caller has
+         * The array the batch was decompressed into, or null if the batch is not compressed. If it holds only a part of
+         * the batch at a time, this is the array of the last record. After the caller has
          * read all records it needs and copied every key and value it keeps, it may pass the array to the next
          * call of {@link #reusingIterator(BufferSupplier, byte[])}, unless {@link #readHeaders()} is true.
          */
@@ -700,7 +703,7 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
         }
 
         /**
-         * True if a record read so far has headers. Headers point into the records, so the decompression array
+         * True if a record read so far from the current {@link #decompressionArray()} has headers. Headers point into the records, so the decompression array
          * must not be used again once a record with headers was read from it.
          */
         public boolean readHeaders() {
@@ -741,19 +744,24 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
 
         /**
          * Moves what is left in the buffer to the start of the array and reads more after it. Headers that were read point
-         * into the array, so then a new array is used.
+         * into the array, so then a new array is used. An array that one large record needed is not kept for the others.
          */
         private void fill(long bytes) {
             int size = buffer.remaining();
             byte[] from = decompressionArray;
-            byte[] to = readHeaders ? new byte[from.length] : from;
+            byte[] to = from;
+            if (readHeaders || from.length > maxArrayBytes) {
+                to = new byte[Math.max(size, Math.min(from.length, maxArrayBytes))];
+                readHeaders = false;
+            }
             System.arraycopy(from, buffer.position(), to, 0, size);
             try {
-                while (size < bytes || size < to.length) {
+                // A larger array gets only the record that needs it.
+                while (size < bytes || size < Math.min(to.length, maxArrayBytes)) {
                     // The size of the record may be wrong, so the array grows only while there is data for it.
                     if (size == to.length)
                         to = Arrays.copyOf(to, (int) Math.min(Integer.MAX_VALUE - 8, 2L * to.length));
-                    int read = rest.read(to, size, to.length - size);
+                    int read = rest.read(to, size, (int) Math.min(to.length, Math.max(bytes, maxArrayBytes)) - size);
                     if (read < 0)
                         break;
                     size += read;

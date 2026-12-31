@@ -19,6 +19,7 @@ package org.apache.kafka.clients.consumer.internals;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.InterruptException;
 import org.apache.kafka.common.internals.IdempotentCloser;
+import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.utils.Timer;
 import org.apache.kafka.common.utils.internals.LogContext;
 
@@ -67,8 +68,8 @@ public class FetchBuffer implements AutoCloseable {
     private CompletedFetch nextInLineFetch;
 
     private final UndeliveredLimit limit;
-    // What the network thread asks to drop, see askToDropPausedData. Written with the lock.
-    private volatile Map<Integer, Long> bytesToDropByNode = Map.of();
+    // The partitions that wait for room, by broker, see askToDropData. Null if there is nothing to drop.
+    private volatile Map<Integer, Set<TopicPartition>> waitingForRoom;
     // Partitions whose data was dropped to make room, and of which no record was returned since
     private final Set<TopicPartition> droppedPartitions = ConcurrentHashMap.newKeySet();
 
@@ -78,6 +79,8 @@ public class FetchBuffer implements AutoCloseable {
 
     /** A summary of the buffered data of one partition. It decides whether and where a prefetch is sent. */
     static final class BufferedState {
+        /** Where the first data starts. If this is not the position of the partition, the data is stale. */
+        long firstOffset;
         long prefetchOffset;
         long bytes;
         boolean eligible = true;
@@ -98,7 +101,11 @@ public class FetchBuffer implements AutoCloseable {
     }
 
     private void addBufferedState(Map<TopicPartition, BufferedState> states, CompletedFetch cf) {
-        BufferedState state = states.computeIfAbsent(cf.partition, tp -> new BufferedState());
+        BufferedState state = states.computeIfAbsent(cf.partition, tp -> {
+            BufferedState first = new BufferedState();
+            first.firstOffset = cf.nextFetchOffset();
+            return first;
+        });
         state.prefetchOffset = Math.max(state.prefetchOffset, cf.prefetchOffset);
         state.bytes += cf.sizeInBytes;
         if (!cf.prefetchEligible || prefetchInvalidated.contains(cf.partition))
@@ -120,88 +127,165 @@ public class FetchBuffer implements AutoCloseable {
     }
 
     /**
-     * Asks the application thread to drop data of paused partitions the next time it collects records. The network
-     * thread calls this when a partition that the application wants to read has no data, and there is no room to fetch
-     * more. Only the application thread can drop the data, because it may have open streams of these fetches.
+     * Asks the application thread to drop data the next time it collects records, so that the network thread can send
+     * more fetches. That is stale data, which will never be returned, for example after a seek or a rebalance, and data
+     * of paused partitions if a partition that the application wants to read has no room for its data. Only the
+     * application thread can drop the data, because it may have open streams of these fetches.
      *
-     * @param bytesByNode how many bytes to free, by the broker that sent them
+     * <p>Each call replaces the one before, because it is about the fetches that were planned last.
+     *
+     * @param waitingForRoom the partitions that got no fetch because there is no room, by their broker
+     * @param staleInFront whether stale data is in front of a partition that the application wants to read
      * @return true if there is data that can be dropped, so that it is worth to wake up the application thread
      */
-    boolean askToDropPausedData(Map<Integer, Long> bytesByNode, Predicate<TopicPartition> isPaused, Predicate<TopicPartition> isFetchable) {
+    boolean askToDropData(Map<Integer, Set<TopicPartition>> waitingForRoom, boolean staleInFront, ConsumerSubscriptionState subscriptions) {
+        if (waitingForRoom.isEmpty() && !staleInFront) {
+            this.waitingForRoom = null;
+            return false;
+        }
         try {
             lock.lock();
-            bytesToDropByNode = bytesByNode;
-            return !bytesByNode.isEmpty() && !pausedDataToDrop(bytesByNode, isPaused, isFetchable).isEmpty();
+            Set<CompletedFetch> toDrop = dataToDrop(waitingForRoom, subscriptions);
+            this.waitingForRoom = toDrop.isEmpty() ? null : waitingForRoom;
+            return !toDrop.isEmpty();
         } finally {
             lock.unlock();
         }
     }
 
     /**
-     * Drops data of paused partitions if the network thread asked for it. The partitions fetch it again from their
-     * position after they are resumed. This is the only place that drops data to make room. Called on the application
-     * thread.
+     * Drops data if the network thread asked for it. What is dropped is decided here, because since then the application
+     * may have paused or resumed partitions, and other data may have made room. The partitions fetch the data again from
+     * their position after they are resumed. This is the only place that drops data to make room. Called on the
+     * application thread.
      */
-    void dropPausedDataIfAsked(Predicate<TopicPartition> isPaused, Predicate<TopicPartition> isFetchable) {
-        if (bytesToDropByNode.isEmpty())
+    void dropDataIfAsked(ConsumerSubscriptionState subscriptions) {
+        Map<Integer, Set<TopicPartition>> asked = waitingForRoom;
+        if (asked == null)
             return;
         Set<CompletedFetch> toDrop;
+        Set<CompletedFetch> stale;
         try {
             lock.lock();
-            toDrop = pausedDataToDrop(bytesToDropByNode, isPaused, isFetchable);
-            bytesToDropByNode = Map.of();
+            toDrop = dataToDrop(asked, subscriptions);
+            waitingForRoom = null;
+            stale = staleData(unconsumedFetches(), subscriptions);
             completedFetches.removeIf(toDrop::contains);
             if (nextInLineFetch != null && toDrop.contains(nextInLineFetch))
                 nextInLineFetch = null;
+            // Before the lock is released, so that the network thread does not ask for more in place of this data.
+            Map<FetchedResponse, Integer> dropped = new HashMap<>();
+            toDrop.forEach(fetch -> dropped.merge(fetch.response(), 1, Integer::sum));
+            dropped.forEach((response, parts) -> {
+                if (parts == response.partsLeft())
+                    limit.dropping(response);
+            });
         } finally {
             lock.unlock();
         }
         for (CompletedFetch fetch : toDrop) {
-            log.debug("Dropping {} bytes of paused partition {} to make room", fetch.sizeInBytes, fetch.partition);
-            droppedPartitions.add(fetch.partition);
-            stats().pausedDropCount.incrementAndGet();
-            stats().pausedDropBytes.addAndGet(fetch.sizeInBytes);
+            log.debug("Dropping {} bytes of partition {} to make room", fetch.sizeInBytes, fetch.partition);
+            if (stale.contains(fetch)) {
+                invalidatePrefetch(fetch.partition);
+                stats().staleDropCount.incrementAndGet();
+                stats().staleDropBytes.addAndGet(fetch.sizeInBytes);
+            } else {
+                droppedPartitions.add(fetch.partition);
+                stats().pausedDropCount.incrementAndGet();
+                stats().pausedDropBytes.addAndGet(fetch.sizeInBytes);
+            }
             fetch.drain();
         }
     }
 
     /**
-     * Chooses the data to drop. A response is freed only as a whole, so only responses are chosen of which nothing but
-     * data of paused partitions is left. The oldest one is dropped first.
+     * Returns the data that will never be returned: its partition is not assigned any more or has no position, or the
+     * data does not continue from the position or from the data before it.
+     */
+    private static Set<CompletedFetch> staleData(List<CompletedFetch> fetches, ConsumerSubscriptionState subscriptions) {
+        Set<CompletedFetch> stale = new HashSet<>();
+        Map<TopicPartition, Long> nextOffsets = new HashMap<>();
+        for (CompletedFetch fetch : fetches) {
+            // An error is handled when the application reaches it.
+            if (fetch.partitionData.errorCode() != Errors.NONE.code() && subscriptions.isAssigned(fetch.partition))
+                continue;
+            long nextOffset = nextOffsets.computeIfAbsent(fetch.partition, tp -> {
+                ConsumerSubscriptionState.FetchPosition position = subscriptions.positionOrNull(tp);
+                return position == null ? -1 : position.offset;
+            });
+            if (fetch.nextFetchOffset() == nextOffset)
+                nextOffsets.put(fetch.partition, fetch.prefetchOffset);
+            else
+                stale.add(fetch);
+        }
+        return stale;
+    }
+
+    /**
+     * Chooses the data to drop. All stale data is chosen if a partition waits for room, or if stale data is in front of
+     * a partition that the application wants to read. Data of paused partitions is chosen only as far as it is needed.
+     *
+     * <p>A response is freed only as a whole, so only responses are chosen of which nothing but stale data and data of
+     * paused partitions is left. The oldest one is dropped first.
      *
      * <p>Data that was already dropped once, and of which nothing was returned since, is dropped last, and then the
      * newest first. So when the application resumes many partitions in turn, the data that has waited longest is still
      * there when its turn comes. Otherwise each partition could lose its data again before the application reads it.
      *
-     * <p>Nothing is dropped for a broker that has data the application can read. Reading it makes room too.
+     * <p>No paused data is dropped for a broker that has data the application can read. Reading it makes room too.
      */
-    private Set<CompletedFetch> pausedDataToDrop(Map<Integer, Long> bytesByNode, Predicate<TopicPartition> isPaused,
-                                                 Predicate<TopicPartition> isFetchable) {
+    private Set<CompletedFetch> dataToDrop(Map<Integer, Set<TopicPartition>> waitingForRoom, ConsumerSubscriptionState subscriptions) {
+        List<CompletedFetch> all = unconsumedFetches();
+        if (all.isEmpty())
+            return Set.of();
+        Set<CompletedFetch> stale = staleData(all, subscriptions);
         Map<FetchedResponse, List<CompletedFetch>> byResponse = new HashMap<>();
-        Set<Integer> nodesToWaitFor = new HashSet<>();
-        for (CompletedFetch fetch : unconsumedFetches()) {
+        Set<Integer> brokers = new HashSet<>();
+        waitingForRoom.forEach((node, partitions) -> {
+            if (partitions.stream().anyMatch(subscriptions::isFetchable))
+                brokers.add(node);
+        });
+        Set<Integer> readableBrokers = new HashSet<>();
+        boolean staleInFront = false;
+        for (CompletedFetch fetch : all) {
             byResponse.computeIfAbsent(fetch.response(), r -> new ArrayList<>()).add(fetch);
-            if (isFetchable.test(fetch.partition))
-                nodesToWaitFor.add(fetch.response().node);
+            if (subscriptions.isFetchable(fetch.partition)) {
+                if (stale.contains(fetch))
+                    staleInFront = true;
+                else
+                    readableBrokers.add(fetch.response().node);
+            }
         }
+        if (brokers.isEmpty() && !staleInFront)
+            return Set.of();
 
+        Set<CompletedFetch> toDrop = new LinkedHashSet<>(stale);
+        Map<Integer, Long> freedByStale = new HashMap<>();
         List<FetchedResponse> candidates = new ArrayList<>();
         Set<FetchedResponse> droppedBefore = new HashSet<>();
         byResponse.forEach((response, fetches) -> {
-            if (bytesByNode.containsKey(response.node) && !nodesToWaitFor.contains(response.node)
-                    && fetches.size() == response.partsLeft() && fetches.stream().allMatch(fetch -> isPaused.test(fetch.partition))) {
+            if (fetches.size() != response.partsLeft())
+                return;
+            List<CompletedFetch> current = new ArrayList<>(fetches);
+            current.removeAll(stale);
+            if (current.isEmpty()) {
+                freedByStale.merge(response.node, response.bytes, Long::sum);
+            } else if (!readableBrokers.contains(response.node) && current.stream().allMatch(fetch -> subscriptions.isPaused(fetch.partition))) {
                 candidates.add(response);
-                if (fetches.stream().anyMatch(fetch -> droppedPartitions.contains(fetch.partition)))
+                if (current.stream().anyMatch(fetch -> droppedPartitions.contains(fetch.partition)))
                     droppedBefore.add(response);
             }
         });
+        brokers.removeAll(readableBrokers);
+        if (brokers.isEmpty() || candidates.isEmpty())
+            return toDrop;
         candidates.sort(Comparator.comparing((FetchedResponse response) -> droppedBefore.contains(response))
                 .thenComparingLong(response -> droppedBefore.contains(response) ? -response.sequence : response.sequence));
 
-        Set<CompletedFetch> toDrop = new LinkedHashSet<>();
-        Map<Integer, Long> missing = new HashMap<>(bytesByNode);
+        Map<Integer, Long> missing = limit.bytesToFree(brokers);
+        freedByStale.forEach((node, bytes) -> missing.computeIfPresent(node, (n, left) -> left - bytes));
         for (FetchedResponse response : candidates) {
-            if (missing.get(response.node) <= 0)
+            if (missing.getOrDefault(response.node, 0L) <= 0)
                 continue;
             missing.merge(response.node, -response.bytes, Long::sum);
             for (CompletedFetch fetch : byResponse.get(response)) {

@@ -145,6 +145,8 @@ public class CompletedFetch {
     private int[] predecodedMemory;
     // The estimated memory of all records that the decoder decoded
     private int decodedMemory;
+    // The decompression array that is in decodedMemory already, because a header points into it
+    private byte[] countedArray;
     // The bytes reserved for the predecoded records that were not handed out yet
     private long reservedBytes;
     private DecodedBytesLimit decodedBytesLimit;
@@ -158,7 +160,8 @@ public class CompletedFetch {
     private Throwable deferredException;
     // The position as the application thread sees it. These lag behind the decode state while predecoded
     // records wait. Only the application thread uses them, after the constructor.
-    private long appNextFetchOffset;
+    // The network thread reads the offset too, to find data that will never be returned.
+    private volatile long appNextFetchOffset;
     private Optional<Integer> appLastEpoch = Optional.empty();
     private boolean appExhausted;
 
@@ -468,6 +471,7 @@ public class CompletedFetch {
         // both may keep the decompression array alive
         lastRecord = null;
         decompressionArray = null;
+        countedArray = null;
     }
 
     /**
@@ -506,6 +510,7 @@ public class CompletedFetch {
         currentBatch = null;
         lastRecord = null;
         decompressionArray = null;
+        countedArray = null;
         reopenCurrentBatch = false;
         cachedRecordException = null;
         deferredException = null;
@@ -581,8 +586,10 @@ public class CompletedFetch {
                 // The records handed out keep only copies of their key and value, but their headers point into
                 // the decompression array, so it is used again only if no record had headers.
                 DefaultRecordBatch.ReusingRecordIterator iterator = (DefaultRecordBatch.ReusingRecordIterator) records;
-                if (iterator.decompressionArray() != null)
-                    decompressionArray = iterator.readHeaders() ? null : iterator.decompressionArray();
+                // A larger array was needed for one large record.
+                byte[] array = iterator.decompressionArray();
+                if (array != null)
+                    decompressionArray = iterator.readHeaders() || array.length > MAX_DECOMPRESSION_ARRAY_BYTES ? null : array;
                 // Without compression, the headers point into the response itself.
                 else if (iterator.readHeaders())
                     responseMayBeReferenced = true;
@@ -753,11 +760,9 @@ public class CompletedFetch {
         predecodedMemory[predecodedCount++] = decodedMemory;
     }
 
-    // Only a decoder thread reserves. It does so in larger steps, because all decoder threads share the limit.
-    private boolean reserveFor(Record record, boolean quiet) {
-        if (!quiet)
-            return true;
-        long missing = decodedMemory + memoryOf(record) - reservedBytes;
+    // Called on a decoder thread. It reserves in larger steps, because all decoder threads share the limit.
+    private boolean reserveFor(long memory) {
+        long missing = decodedMemory + memory - reservedBytes;
         if (missing <= 0)
             return true;
         long step = Math.max(missing, RESERVE_STEP_BYTES);
@@ -777,14 +782,22 @@ public class CompletedFetch {
 
     /**
      * An estimate of the memory that the record needs when it is decoded. The headers of a record point into the array
-     * that its batch was decompressed into, so the part of the record in that array counts too, with some unused space.
+     * that its batch was decompressed into, and keep it. The first record that does so counts with the whole array.
      */
-    static long memoryOf(Record record) {
+    private long memoryOf(Record record) {
+        long memory = record.sizeInBytes() + RECORD_OVERHEAD_BYTES;
         int headers = record.headers().length;
-        long recordBytes = record.sizeInBytes();
-        if (headers > 0)
-            recordBytes += recordBytes * 3 / 2;
-        return recordBytes + RECORD_OVERHEAD_BYTES + (long) headers * HEADER_OVERHEAD_BYTES;
+        if (headers > 0) {
+            memory += (long) headers * HEADER_OVERHEAD_BYTES;
+            if (!(records instanceof DefaultRecordBatch.ReusingRecordIterator))
+                memory += record.sizeInBytes();
+            else {
+                byte[] array = ((DefaultRecordBatch.ReusingRecordIterator) records).decompressionArray();
+                if (array != null && array != countedArray)
+                    memory += array.length;
+            }
+        }
+        return memory;
     }
 
     /**
@@ -820,7 +833,11 @@ public class CompletedFetch {
                     corruptLastRecord = false;
                 }
 
-                if (lastRecord == null || !reserveFor(lastRecord, quiet))
+                if (lastRecord == null)
+                    break;
+                // Only a decoder thread reserves.
+                long memory = quiet ? memoryOf(lastRecord) : 0;
+                if (quiet && !reserveFor(memory))
                     break;
 
                 // lastEpoch is the leader epoch of the current batch, so all its records can share it
@@ -830,7 +847,9 @@ public class CompletedFetch {
                 bytesRead += lastRecord.sizeInBytes();
                 nextFetchOffset = lastRecord.offset() + 1;
                 if (quiet) {
-                    decodedMemory += (int) memoryOf(lastRecord);
+                    decodedMemory += (int) memory;
+                    if (lastRecord.headers().length > 0 && this.records instanceof DefaultRecordBatch.ReusingRecordIterator)
+                        countedArray = ((DefaultRecordBatch.ReusingRecordIterator) this.records).decompressionArray();
                     addPredecoded(record, fetchConfig.maxPollRecords);
                 } else
                     records.add(record);

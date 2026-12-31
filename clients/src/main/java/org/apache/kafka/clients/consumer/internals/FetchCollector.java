@@ -92,7 +92,7 @@ public class FetchCollector<K, V> {
         final Fetch<K, V> fetch = Fetch.empty();
         final Queue<CompletedFetch> pausedCompletedFetches = new ArrayDeque<>();
         int recordsRemaining = fetchConfig.maxPollRecords;
-        fetchBuffer.dropPausedDataIfAsked(subscriptions::isPaused, subscriptions::isFetchable);
+        fetchBuffer.dropDataIfAsked(subscriptions);
 
         try {
             while (recordsRemaining > 0) {

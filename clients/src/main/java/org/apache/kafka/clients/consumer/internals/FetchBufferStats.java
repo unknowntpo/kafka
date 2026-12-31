@@ -37,6 +37,10 @@ final class FetchBufferStats {
     final AtomicLong pausedDropCount = new AtomicLong();
     /** The compressed bytes of these fetches. */
     final AtomicLong pausedDropBytes = new AtomicLong();
+    /** How many fetches that could never be returned, such as after a seek, were dropped to make room. */
+    final AtomicLong staleDropCount = new AtomicLong();
+    /** The compressed bytes of these fetches. */
+    final AtomicLong staleDropBytes = new AtomicLong();
     /** How many fetches of paused partitions gave up their decoded records. They are decoded again after a resume. */
     final AtomicLong pausedUndecodeCount = new AtomicLong();
     /** How many decodes a decoder thread ended early because the next record did not fit into the limit. */
@@ -107,6 +111,8 @@ final class FetchBufferStats {
         volatile long usedBytes;
         /** The most that the request without a response asks for. */
         volatile long reservedBytes;
+        /** The part of {@link #usedBytes} that is being dropped, but that a decoder thread may still read. */
+        volatile long droppingBytes;
         /** The highest sum of {@link #usedBytes} and {@link #reservedBytes} since the start. */
         volatile long peakBytes;
     }

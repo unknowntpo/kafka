@@ -103,9 +103,9 @@ public class UndeliveredLimitTest {
             long decoded = Math.min(32 * mib, limit / 3);
             assertTrue(undelivered.decoded().tryReserve(decoded));
             assertFalse(undelivered.decoded().tryReserve(1));
-            undelivered.plan(Set.of(0));
+            undelivered.plan(Set.of(0), FETCH_MAX_BYTES);
             assertEquals(limit - decoded, undelivered.stats().nodeQuotas.get(0).quotaBytes);
-            undelivered.plan(Set.of(0, 1, 2, 3));
+            undelivered.plan(Set.of(0, 1, 2, 3), FETCH_MAX_BYTES);
             assertEquals((limit - decoded) / 4, undelivered.stats().nodeQuotas.get(3).quotaBytes);
         }
     }
@@ -308,6 +308,7 @@ public class UndeliveredLimitTest {
                     + consumer.stats().pausedDropCount + " fetches");
         }
         assertTrue(consumer.stats().pausedDropCount.get() > 0, "this test needs drops");
+        assertEquals(0, consumer.stats().staleDropCount.get(), "data that can be returned was taken for stale");
         assertTrue(consumer.stats().chargedPeakBytes.get() <= FETCHED_LIMIT);
     }
 
@@ -417,9 +418,14 @@ public class UndeliveredLimitTest {
         }
         assertTrue(requests.containsKey(0), "the old data keeps the broker from getting a fetch");
         requests.get(0).fetchData(Map.of(TOPIC_ID, TOPIC)).forEach((tp, asked) -> assertEquals(1000, asked.fetchOffset));
-        broker.answer(requests);
-        assertEquals(Set.copyOf(partitions(0, 5)), consumer.read(500));
         assertEquals(0, consumer.stats().pausedDropCount.get());
+        Set<TopicPartition> read = new HashSet<>();
+        for (int round = 0; round < 4; round++) {
+            broker.answer(requests);
+            read.addAll(consumer.read(500));
+            requests = consumer.sendFetches();
+        }
+        assertEquals(Set.copyOf(partitions(0, 5)), read);
     }
 
     /** Partitions are revoked while their data waits behind data that is read slowly. Another broker needs the room. */
@@ -675,9 +681,13 @@ public class UndeliveredLimitTest {
             subscriptions.assignFromUser(leaders.keySet());
             metadata.updateWithCurrentRequestVersion(RequestTestUtils.metadataUpdateWithIds(1, Map.of(TOPIC, leaders.size()),
                     Map.of(TOPIC, TOPIC_ID)), false, 0L);
-            leaders.forEach((tp, node) -> subscriptions.seekUnvalidated(tp, new ConsumerSubscriptionState.FetchPosition(0,
-                    Optional.empty(), new Metadata.LeaderAndEpoch(Optional.of(node), Optional.empty()))));
-            leaders.keySet().forEach(subscriptions::completeValidation);
+            leaders.keySet().forEach(tp -> seek(tp, 0));
+        }
+
+        void seek(TopicPartition tp, long offset) {
+            subscriptions.seekUnvalidated(tp, new ConsumerSubscriptionState.FetchPosition(offset, Optional.empty(),
+                    new Metadata.LeaderAndEpoch(Optional.of(leaders.get(tp)), Optional.empty())));
+            subscriptions.completeValidation(tp);
         }
 
         /** Returns the new requests by the ID of the broker. */
@@ -905,7 +915,7 @@ public class UndeliveredLimitTest {
 
         void seek(List<TopicPartition> partitions, long offset) {
             partitions.forEach(tp -> {
-                consumer.subscriptions.seek(tp, offset);
+                consumer.seek(tp, offset);
                 consumer.nextOffsets.put(tp, offset);
             });
         }

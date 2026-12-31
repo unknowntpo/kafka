@@ -466,14 +466,17 @@ public abstract class AbstractFetch implements Closeable {
         Set<Integer> blockedNodes = prefetchBlockedNodes(buffered, nodesOfBuffered);
         Set<Integer> nodeIds = new HashSet<>();
         nodes.values().forEach(node -> nodeIds.add(node.id()));
-        UndeliveredLimit.Plan plan = fetchBuffer.limit().plan(nodeIds);
-        Set<Integer> nodesWithoutRoom = new HashSet<>();
+        UndeliveredLimit.Plan plan = fetchBuffer.limit().plan(nodeIds, fetchConfig.maxBytes);
+        Map<Integer, Set<TopicPartition>> waitingForRoom = new HashMap<>();
         requestMaxBytes.clear();
+        boolean staleInFront = false;
 
         for (Map.Entry<TopicPartition, Node> entry : nodes.entrySet()) {
             TopicPartition partition = entry.getKey();
             Node node = entry.getValue();
             ConsumerSubscriptionState.FetchPosition position = positionForPartition(partition);
+            FetchBuffer.BufferedState bufferedState = buffered.get(partition);
+            staleInFront |= bufferedState != null && bufferedState.firstOffset != position.offset;
 
             if (isUnavailable(node)) {
                 maybeThrowAuthFailure(node);
@@ -490,9 +493,9 @@ public abstract class AbstractFetch implements Closeable {
                 // entire fetch session being evicted. So a node gets no request while one of its buffered
                 // partitions cannot be prefetched, or while its buffered data is over the prefetch limit.
                 log.trace("Skipping fetch for partition {} because its leader node {} hosts buffered partitions", partition, node);
-            } else if (prefetch() && requestMaxBytes.computeIfAbsent(node.id(), id -> plan.maxBytes(id, fetchConfig)) == 0) {
+            } else if (prefetch() && requestMaxBytes.computeIfAbsent(node.id(), plan::maxBytes) == 0) {
                 log.trace("Skipping fetch for partition {} because the data of node {} that waits uses its quota", partition, node);
-                nodesWithoutRoom.add(node.id());
+                waitingForRoom.computeIfAbsent(node.id(), id -> new HashSet<>()).add(partition);
             } else {
                 // if there is a leader and no in-flight requests, issue a new fetch
                 FetchSessionHandler.Builder builder = fetchable.computeIfAbsent(node, k -> {
@@ -502,7 +505,6 @@ public abstract class AbstractFetch implements Closeable {
                 Uuid topicId = topicIds.getOrDefault(partition.topic(), Uuid.ZERO_UUID);
                 // A prefetch continues after the buffered data. Otherwise the fetch starts at the consumed
                 // position, and buffered data that arrives later continues from it again.
-                FetchBuffer.BufferedState bufferedState = buffered.get(partition);
                 long fetchOffset = bufferedState != null ? bufferedState.prefetchOffset : position.offset;
                 if (bufferedState == null)
                     fetchBuffer.clearPrefetchInvalidated(partition);
@@ -519,8 +521,9 @@ public abstract class AbstractFetch implements Closeable {
             }
         }
 
-        nodesOfBuffered.values().forEach(node -> nodesWithoutRoom.remove(node.id()));
-        askForRoom(plan, nodesWithoutRoom);
+        // The next poll then drops the data that is in the way, and the fetch can be sent.
+        if (fetchBuffer.askToDropData(waitingForRoom, prefetch() && staleInFront, subscriptions))
+            fetchBuffer.wakeup();
 
         // If no request can be sent but a fetchable partition has buffered data, this is a safe point to wake
         // the buffer immediately because progress can be made by consuming the buffered data. If nothing is
@@ -555,19 +558,6 @@ public abstract class AbstractFetch implements Closeable {
         if (prefetch())
             nodes.putAll(last);
         return nodes;
-    }
-
-    /**
-     * Asks the application thread to drop the data of paused partitions that is in the way. The next poll then sends
-     * the fetch.
-     *
-     * @param nodesWithoutRoom nodes that got no fetch and have no data that the application can read
-     */
-    private void askForRoom(UndeliveredLimit.Plan plan, Set<Integer> nodesWithoutRoom) {
-        Map<Integer, Long> bytesToFree = new HashMap<>();
-        nodesWithoutRoom.forEach(node -> bytesToFree.putAll(plan.bytesToFree(node)));
-        if (fetchBuffer.askToDropPausedData(bytesToFree, subscriptions::isPaused, subscriptions::isFetchable))
-            fetchBuffer.wakeup();
     }
 
     /**
