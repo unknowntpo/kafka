@@ -17,6 +17,7 @@
 package org.apache.kafka.clients.consumer.internals;
 
 import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.IsolationLevel;
 import org.apache.kafka.common.KafkaException;
@@ -58,6 +59,8 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
+import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 import static org.apache.kafka.clients.consumer.internals.ConsumerUtils.createFetchMetricsManager;
@@ -314,6 +317,88 @@ public class FetchCollectorTest {
         // The next-in-line CompletedFetch should be null; the CompletedFetch is added to the FetchBuffer
         // queue by the FetchCollector when it detects a 'paused' partition.
         assertNull(fetchBuffer.nextInLineFetch());
+    }
+
+    /**
+     * The partition is paused after half of its first fetch was returned. Its second fetch continues after the first
+     * one, so both are kept, and all their records are returned after the partition is resumed.
+     */
+    @Test
+    public void testPausedPartitionKeepsTheFetchThatFollowsAPartlyReadFetch() {
+        buildDependencies(5);
+        assignAndSeek(topicAPartition0);
+        fetchBuffer.add(fetchOfTenRecords(topicAPartition0, 0));
+        assertEquals(List.of(0L, 1L, 2L, 3L, 4L), collectOffsets(topicAPartition0));
+        fetchBuffer.add(fetchOfTenRecords(topicAPartition0, 10));
+
+        subscriptions.pause(topicAPartition0);
+        assertEquals(List.of(), collectOffsets(topicAPartition0));
+        subscriptions.resume(topicAPartition0);
+
+        assertEquals(List.of(5L, 6L, 7L, 8L, 9L), collectOffsets(topicAPartition0));
+        assertEquals(List.of(10L, 11L, 12L, 13L, 14L), collectOffsets(topicAPartition0));
+        assertEquals(List.of(15L, 16L, 17L, 18L, 19L), collectOffsets(topicAPartition0));
+    }
+
+    /**
+     * The other partition fills the poll before the second fetch of the paused partition is reached. The first fetch
+     * must still be in front of the second one afterwards.
+     */
+    @Test
+    public void testPausedPartitionKeepsItsOrderWhenAnotherPartitionFillsThePoll() {
+        TopicPartition pausedPartition = topicAPartition0;
+        TopicPartition readPartition = topicAPartition1;
+        buildDependencies(5);
+        assign(pausedPartition, readPartition);
+        subscriptions.seek(pausedPartition, 0);
+        subscriptions.seek(readPartition, 0);
+        fetchBuffer.add(fetchOfTenRecords(pausedPartition, 0));
+        fetchBuffer.add(fetchOfTenRecords(readPartition, 0));
+        fetchBuffer.add(fetchOfTenRecords(pausedPartition, 10));
+
+        subscriptions.pause(pausedPartition);
+        assertEquals(List.of(0L, 1L, 2L, 3L, 4L), collectOffsets(readPartition));
+        assertEquals(List.of(5L, 6L, 7L, 8L, 9L), collectOffsets(readPartition));
+        subscriptions.resume(pausedPartition);
+
+        List<Long> offsets = new ArrayList<>();
+        for (int i = 0; i < 4; i++)
+            offsets.addAll(collectOffsets(pausedPartition));
+        assertEquals(LongStream.range(0, 20).boxed().collect(Collectors.toList()), offsets);
+    }
+
+    @Test
+    public void testSeekWhilePausedDropsTheFetchesOfTheOldPosition() {
+        buildDependencies(5);
+        assignAndSeek(topicAPartition0);
+        fetchBuffer.add(fetchOfTenRecords(topicAPartition0, 0));
+        fetchBuffer.add(fetchOfTenRecords(topicAPartition0, 10));
+        assertEquals(List.of(0L, 1L, 2L, 3L, 4L), collectOffsets(topicAPartition0));
+
+        subscriptions.pause(topicAPartition0);
+        assertEquals(List.of(), collectOffsets(topicAPartition0));
+        subscriptions.seek(topicAPartition0, 100);
+        subscriptions.resume(topicAPartition0);
+
+        assertEquals(List.of(), collectOffsets(topicAPartition0));
+        assertTrue(fetchBuffer.isEmpty());
+        assertEquals(100, subscriptions.position(topicAPartition0).offset);
+    }
+
+    @Test
+    public void testRevokeWhilePausedDropsTheFetches() {
+        buildDependencies(5);
+        assignAndSeek(topicAPartition0);
+        fetchBuffer.add(fetchOfTenRecords(topicAPartition0, 0));
+        fetchBuffer.add(fetchOfTenRecords(topicAPartition0, 10));
+        assertEquals(List.of(0L, 1L, 2L, 3L, 4L), collectOffsets(topicAPartition0));
+
+        subscriptions.pause(topicAPartition0);
+        assertEquals(List.of(), collectOffsets(topicAPartition0));
+        assign(topicAPartition1);
+
+        assertEquals(List.of(), collectOffsets(topicAPartition0));
+        assertTrue(fetchBuffer.isEmpty());
     }
 
     @ParameterizedTest
@@ -822,6 +907,26 @@ public class FetchCollectorTest {
         p.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, String.valueOf(maxPollRecords));
 
         return p;
+    }
+
+    /** Collects one poll and returns the offsets of the given partition. */
+    private List<Long> collectOffsets(TopicPartition tp) {
+        return fetchCollector.collectFetch(fetchBuffer).records().getOrDefault(tp, List.of()).stream()
+                .map(ConsumerRecord::offset)
+                .collect(Collectors.toList());
+    }
+
+    /** A fetch response with ten records of the partition, starting at the given offset. */
+    private CompletedFetch fetchOfTenRecords(TopicPartition tp, long baseOffset) {
+        SimpleRecord[] records = new SimpleRecord[10];
+        Arrays.fill(records, new SimpleRecord("value".getBytes()));
+        return new CompletedFetchBuilder()
+                .partition(tp)
+                .fetchOffset(baseOffset)
+                .partitionData(new FetchResponseData.PartitionData()
+                        .setHighWatermark(1000)
+                        .setRecords(MemoryRecords.withRecords(baseOffset, Compression.NONE, records)))
+                .build();
     }
 
     private void assign(TopicPartition... partitions) {
