@@ -53,6 +53,7 @@ import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -310,6 +311,184 @@ public class UndeliveredLimitTest {
         assertTrue(consumer.stats().chargedPeakBytes.get() <= FETCHED_LIMIT);
     }
 
+    /** A decoder thread still reads a dropped fetch, so its room is not free yet. Nothing else is dropped for that. */
+    @Test
+    public void testNothingMoreIsDroppedWhileADecoderFinishes() throws Exception {
+        Consumer consumer = new Consumer();
+        PausedHoarder first = new PausedHoarder(consumer, partitions(0, 4));
+        PausedHoarder second = new PausedHoarder(consumer, partitions(4, 8));
+        WaitingPartition waiting = new WaitingPartition(consumer, tp(8));
+        FullResponseBroker broker = new FullResponseBroker(consumer, 0, partitions(0, 9));
+        consumer.start();
+        waiting.pause();
+        second.pause();
+        broker.answer(consumer.sendFetches());
+        first.pause();
+        second.resume();
+        broker.answer(consumer.sendFetches());
+        second.pause();
+        waiting.resume();
+
+        StuckDecoder decoder = new StuckDecoder(consumer.buffer.peek());
+        try {
+            for (int round = 0; round < 3; round++) {
+                assertEquals(Map.of(), consumer.sendFetches(), "the decoder still keeps the response");
+                consumer.read(500);
+            }
+            assertEquals(4, consumer.stats().pausedDropCount.get());
+        } finally {
+            decoder.unblock();
+        }
+        assertEquals(Set.of(0), consumer.sendFetches().keySet());
+        second.resume();
+        assertEquals(Set.copyOf(second.partitions), consumer.read(500));
+    }
+
+    /** The application pauses the partition that needed room, before its next poll drops anything. */
+    @Test
+    public void testNothingIsDroppedWhenTheRoomIsNotNeededAnyMore() {
+        Consumer consumer = new Consumer();
+        PausedHoarder hoarder = new PausedHoarder(consumer, partitions(0, 4));
+        WaitingPartition waiting = new WaitingPartition(consumer, tp(4));
+        FullResponseBroker broker = new FullResponseBroker(consumer, 0, partitions(0, 5));
+        consumer.start();
+        waiting.pause();
+        broker.answer(consumer.sendFetches());
+        broker.answer(consumer.sendFetches());
+        hoarder.pause();
+        waiting.resume();
+        assertEquals(Map.of(), consumer.sendFetches());
+
+        waiting.pause();
+        consumer.read(500);
+        assertEquals(0, consumer.stats().pausedDropCount.get());
+    }
+
+    /** Paused data of one broker uses the whole limit, and two brokers need room. One poll frees enough for both. */
+    @Test
+    public void testOnePollFreesTheRoomForAllBrokers() {
+        Consumer consumer = new Consumer();
+        PausedHoarder first = new PausedHoarder(consumer, partitions(0, 4));
+        PausedHoarder second = new PausedHoarder(consumer, partitions(4, 8));
+        WaitingPartition waiting = new WaitingPartition(consumer, tp(8));
+        WaitingPartition waitingAtOtherBroker = new WaitingPartition(consumer, tp(9));
+        FullResponseBroker broker = new FullResponseBroker(consumer, 0, partitions(0, 9));
+        new FullResponseBroker(consumer, 1, partitions(9, 10));
+        consumer.start();
+        waiting.pause();
+        waitingAtOtherBroker.pause();
+        second.pause();
+        broker.answer(consumer.sendFetches());
+        first.pause();
+        second.resume();
+        broker.answer(consumer.sendFetches());
+        second.pause();
+        assertEquals(FETCHED_LIMIT, consumer.fetchedBytes());
+
+        waiting.resume();
+        waitingAtOtherBroker.resume();
+        assertEquals(Map.of(), consumer.sendFetches());
+        consumer.read(500);
+        assertEquals(Set.of(0, 1), consumer.sendFetches().keySet());
+    }
+
+    /**
+     * The application seeks away from data that uses up the quota of a broker, while it reads data of another broker
+     * slowly. The old data is never returned, so it does not keep the partitions from getting new data.
+     */
+    @Test
+    public void testDataFromBeforeASeekGivesItsRoomBack() {
+        Consumer consumer = new Consumer();
+        FullResponseBroker slowlyRead = new FullResponseBroker(consumer, 1, partitions(4, 5));
+        FullResponseBroker broker = new FullResponseBroker(consumer, 0, partitions(0, 4));
+        SlowApplication application = new SlowApplication(consumer);
+        consumer.start();
+        Map<Integer, FetchRequest> first = consumer.sendFetches();
+        slowlyRead.answer(first);
+        application.readOneRecord();
+        broker.answer(first);
+        broker.answer(consumer.sendFetches());
+        application.seek(partitions(0, 4), 1000);
+
+        Map<Integer, FetchRequest> requests = Map.of();
+        for (int round = 0; round < 3 && !requests.containsKey(0); round++) {
+            requests = consumer.sendFetches();
+            application.readOneRecord();
+        }
+        assertTrue(requests.containsKey(0), "the old data keeps the broker from getting a fetch");
+        requests.get(0).fetchData(Map.of(TOPIC_ID, TOPIC)).forEach((tp, asked) -> assertEquals(1000, asked.fetchOffset));
+        broker.answer(requests);
+        assertEquals(Set.copyOf(partitions(0, 5)), consumer.read(500));
+        assertEquals(0, consumer.stats().pausedDropCount.get());
+    }
+
+    /** Partitions are revoked while their data waits behind data that is read slowly. Another broker needs the room. */
+    @Test
+    public void testDataOfRevokedPartitionsGivesItsRoomBack() {
+        Consumer consumer = new Consumer();
+        WaitingPartition slowlyRead = new WaitingPartition(consumer, tp(0));
+        WaitingPartition waiting = new WaitingPartition(consumer, tp(4));
+        FullResponseBroker broker = new FullResponseBroker(consumer, 0, partitions(0, 4));
+        FullResponseBroker otherBroker = new FullResponseBroker(consumer, 1, partitions(4, 5));
+        SlowApplication application = new SlowApplication(consumer);
+        consumer.start();
+        waiting.pause();
+        broker.answer(consumer.sendFetches());
+        slowlyRead.pause();
+        broker.answer(consumer.sendFetches());
+        slowlyRead.resume();
+        application.readOneRecord();
+
+        new Rebalance(consumer).revoke(partitions(1, 4));
+        waiting.resume();
+        Map<Integer, FetchRequest> requests = Map.of();
+        for (int round = 0; round < 3 && !requests.containsKey(1); round++) {
+            requests = consumer.sendFetches();
+            application.readOneRecord();
+        }
+        assertTrue(requests.containsKey(1), "data of revoked partitions keeps the other broker from getting a fetch");
+        otherBroker.answer(requests);
+        assertEquals(Set.of(tp(0), tp(4)), consumer.read(500));
+    }
+
+    /** There are more brokers than bytes. This must not turn off the limit. */
+    @Test
+    public void testTinyLimitIsNotExceeded() {
+        Consumer consumer = new Consumer(3, FETCH_MAX_BYTES);
+        for (int i = 0; i < 3; i++)
+            new FullResponseBroker(consumer, i, partitions(i, i + 1));
+        consumer.start();
+        assertFalse(consumer.sendFetches().isEmpty());
+        assertTrue(consumer.stats().chargedPeakBytes.get() <= 2, consumer.stats().chargedPeakBytes + " bytes at the peak");
+    }
+
+    /** With a small fetch.max.bytes a fetch needs less than half of the quota, so paused data can stay. */
+    @Test
+    public void testSmallFetchNeedsOnlyItsOwnRoom() {
+        Consumer consumer = new Consumer(LIMIT, PARTITION_MAX_BYTES);
+        PausedHoarder hoarder = new PausedHoarder(consumer, partitions(0, 5));
+        WaitingPartition waiting = new WaitingPartition(consumer, tp(5));
+        FullResponseBroker broker = new FullResponseBroker(consumer, 0, partitions(0, 6));
+        consumer.start();
+        waiting.pause();
+        hoarder.pause();
+        for (TopicPartition partition : hoarder.partitions) {
+            consumer.subscriptions.resume(partition);
+            broker.answer(consumer.sendFetches());
+            consumer.subscriptions.pause(partition);
+        }
+        assertEquals(5 * PARTITION_MAX_BYTES, consumer.fetchedBytes());
+
+        waiting.resume();
+        for (int round = 0; round < 3; round++) {
+            Map<Integer, FetchRequest> requests = consumer.sendFetches();
+            assertEquals(Set.of(0), requests.keySet(), "no fetch in round " + round);
+            broker.answer(requests);
+            waiting.readAll();
+        }
+        assertEquals(0, consumer.stats().pausedDropCount.get());
+    }
+
     /** One partition of a response is not read. It keeps the whole response, so the whole response counts. */
     @Test
     public void testOneSmallPartKeepsTheWholeResponseCounted() {
@@ -460,7 +639,7 @@ public class UndeliveredLimitTest {
     /** The parts of a consumer that send fetches and return records, without threads. */
     private static final class Consumer {
         final ConsumerSubscriptionState subscriptions = new ConsumerSubscriptionState(new LogContext(), AutoOffsetResetStrategy.EARLIEST);
-        final FetchBuffer buffer = new FetchBuffer(new LogContext(), new UndeliveredLimit(LIMIT));
+        final FetchBuffer buffer;
         /** Where the application is in each partition. */
         final Map<TopicPartition, Long> nextOffsets = new HashMap<>();
         final Map<TopicPartition, Node> leaders = new LinkedHashMap<>();
@@ -471,11 +650,24 @@ public class UndeliveredLimitTest {
                 new LogContext(), new ClusterResourceListeners());
         private final Deserializers<byte[], byte[]> deserializers =
                 new Deserializers<>(new ByteArrayDeserializer(), new ByteArrayDeserializer(), null);
-        private final FetchRequestManager manager = new FetchRequestManager(new LogContext(), time, metadata, subscriptions,
-                config(500), buffer, metrics, mock(NetworkClientDelegate.class), new ApiVersions(), 100);
+        private final FetchRequestManager manager;
+
+        Consumer() {
+            this(LIMIT, FETCH_MAX_BYTES);
+        }
+
+        Consumer(long limit, int fetchMaxBytes) {
+            buffer = new FetchBuffer(new LogContext(), new UndeliveredLimit(limit));
+            manager = new FetchRequestManager(new LogContext(), time, metadata, subscriptions,
+                    config(500, fetchMaxBytes), buffer, metrics, mock(NetworkClientDelegate.class), new ApiVersions(), 100);
+        }
 
         private static FetchConfig config(int maxPollRecords) {
-            return new FetchConfig(1, FETCH_MAX_BYTES, 0, PARTITION_MAX_BYTES, maxPollRecords, true, "",
+            return config(maxPollRecords, FETCH_MAX_BYTES);
+        }
+
+        private static FetchConfig config(int maxPollRecords, int fetchMaxBytes) {
+            return new FetchConfig(1, fetchMaxBytes, 0, PARTITION_MAX_BYTES, maxPollRecords, true, "",
                     IsolationLevel.READ_UNCOMMITTED);
         }
 
@@ -709,6 +901,28 @@ public class UndeliveredLimitTest {
 
         void readOneRecord() {
             consumer.read(1);
+        }
+
+        void seek(List<TopicPartition> partitions, long offset) {
+            partitions.forEach(tp -> {
+                consumer.subscriptions.seek(tp, offset);
+                consumer.nextOffsets.put(tp, offset);
+            });
+        }
+    }
+
+    /** Takes partitions away from the consumer. */
+    private static final class Rebalance {
+        private final Consumer consumer;
+
+        Rebalance(Consumer consumer) {
+            this.consumer = consumer;
+        }
+
+        void revoke(List<TopicPartition> partitions) {
+            Set<TopicPartition> left = new HashSet<>(consumer.leaders.keySet());
+            partitions.forEach(left::remove);
+            consumer.subscriptions.assignFromUser(left);
         }
     }
 

@@ -20,6 +20,8 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.common.IsolationLevel;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.compress.Compression;
+import org.apache.kafka.common.header.Header;
+import org.apache.kafka.common.header.internals.RecordHeader;
 import org.apache.kafka.common.message.FetchResponseData;
 import org.apache.kafka.common.record.internal.ControlRecordType;
 import org.apache.kafka.common.record.internal.EndTransactionMarker;
@@ -28,6 +30,7 @@ import org.apache.kafka.common.record.internal.SimpleRecord;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.utils.internals.BufferSupplier;
 import org.apache.kafka.common.utils.internals.LogContext;
+import org.apache.kafka.test.TestUtils;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -35,7 +38,10 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Random;
 import java.util.Set;
 import java.util.function.IntFunction;
 import java.util.stream.Collectors;
@@ -144,6 +150,74 @@ public class CompletedFetchMemoryTest {
         List<ConsumerRecord<byte[], byte[]>> records = fetch.fetchRecords(CONFIG, bytes, 100);
         assertEquals(ALL_OFFSETS, offsets(records));
         records.forEach(record -> assertArrayEquals(new byte[valueBytes], record.value()));
+    }
+
+    /**
+     * A record that is much larger than the others is decompressed into a large array. A small record with a header, whose
+     * header points into the array of its batch, does not keep that array.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testHeaderDoesNotKeepTheArrayOfALargeRecord(boolean sameBatch) throws Exception {
+        SimpleRecord large = new SimpleRecord(new byte[5 * CompletedFetch.MAX_DECOMPRESSION_ARRAY_BYTES]);
+        SimpleRecord small = withHeader(new byte[100]);
+        ByteBuffer data = ByteBuffer.allocate(SIZE);
+        if (sameBatch) {
+            data.put(MemoryRecords.withRecords(0, Compression.lz4().build(), large, small, small).buffer());
+        } else {
+            data.put(MemoryRecords.withRecords(0, Compression.lz4().build(), large).buffer());
+            data.put(MemoryRecords.withRecords(1, Compression.lz4().build(), small, small).buffer());
+        }
+        data.flip();
+        CompletedFetch fetch = newFetch(data, List.of(), mock(FetchMetricsAggregator.class));
+        predecodeOnOtherThread(fetch, CONFIG, new DecodedBytesLimit(0));
+        List<ConsumerRecord<byte[], byte[]>> records = fetch.fetchRecords(CONFIG, bytes, 100);
+        assertEquals(List.of(0L, 1L, 2L), offsets(records));
+        for (byte[] array : headerArrays(records))
+            assertTrue(array.length <= CompletedFetch.MAX_DECOMPRESSION_ARRAY_BYTES, "a header keeps " + array.length + " bytes");
+        assertArrayEquals("trace".getBytes(), records.get(2).headers().lastHeader("id").value());
+    }
+
+    /**
+     * The headers of the decoded records keep the arrays that the batches were decompressed into. These arrays count, also
+     * if only one record has a header, or if the batch does not compress and its array is much larger than its records.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {1, 50})
+    public void testArraysThatHeadersKeepCount(int recordsForEachHeader) throws Exception {
+        Random random = new Random(1);
+        SimpleRecord[] batch = new SimpleRecord[50];
+        long valueBytes = 0;
+        for (int i = 0; i < batch.length; i++) {
+            byte[] value = new byte[1000];
+            random.nextBytes(value);
+            batch[i] = i % recordsForEachHeader == 0 ? withHeader(value) : new SimpleRecord(value);
+            valueBytes += value.length;
+        }
+        CompletedFetch fetch = newFetch(MemoryRecords.withRecords(0, Compression.lz4().build(), batch).buffer(), List.of(),
+                mock(FetchMetricsAggregator.class));
+        DecodedBytesLimit limit = new DecodedBytesLimit(0);
+        predecodeOnOtherThread(fetch, CONFIG, limit);
+        long counted = limit.reserved();
+        long kept = valueBytes;
+        for (byte[] array : headerArrays(fetch.fetchRecords(CONFIG, bytes, 100)))
+            kept += array.length;
+        assertTrue(counted >= kept, "counted " + counted + " bytes, but the records keep " + kept);
+        assertEquals(0, limit.reserved());
+    }
+
+    private static SimpleRecord withHeader(byte[] value) {
+        return new SimpleRecord(0, null, value, new Header[]{new RecordHeader("id", "trace".getBytes())});
+    }
+
+    /** The arrays that the headers point into, each one once. */
+    private static Set<byte[]> headerArrays(List<ConsumerRecord<byte[], byte[]>> records) throws Exception {
+        Set<byte[]> arrays = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (ConsumerRecord<byte[], byte[]> record : records)
+            for (Header header : record.headers())
+                arrays.add(((ByteBuffer) TestUtils.fieldValue(header, RecordHeader.class, "valueBuffer")).array());
+        assertFalse(arrays.isEmpty());
+        return arrays;
     }
 
     private static List<Long> offsets(List<ConsumerRecord<byte[], byte[]>> records) {
