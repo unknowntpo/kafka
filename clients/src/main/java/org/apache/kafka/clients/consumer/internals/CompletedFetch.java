@@ -726,19 +726,32 @@ public class CompletedFetch {
         }
     }
 
-    /** Takes records from the first page. A whole page is taken as it is, and a part of a page is copied. */
+    /**
+     * Takes up to {@code maxRecords} records. A whole page is taken as it is. After a part of a page was taken, the
+     * records of a poll are in two pages. They are copied into one list, so that the caller does not have to come back
+     * for the second part.
+     */
     private <K, V> List<ConsumerRecord<K, V>> takePredecoded(int maxRecords) {
-        @SuppressWarnings({"unchecked", "rawtypes"})
-        List<ConsumerRecord<K, V>> page = (List) predecoded.peekFirst();
-        int start = predecodedPagePos;
-        int end = (int) Math.min((long) start + maxRecords, page.size());
-        if (end == page.size()) {
-            predecoded.pollFirst();
-            predecodedPagePos = 0;
-        } else {
+        int count = Math.min(maxRecords, predecodedCount - predecodedPos);
+        if (predecodedPagePos == 0 && predecoded.element().size() == count)
+            return pageOf(predecoded.remove());
+        List<ConsumerRecord<K, V>> records = new ArrayList<>(count);
+        while (records.size() < count) {
+            List<ConsumerRecord<K, V>> page = pageOf(predecoded.element());
+            int end = Math.min(predecodedPagePos + count - records.size(), page.size());
+            records.addAll(page.subList(predecodedPagePos, end));
             predecodedPagePos = end;
+            if (end == page.size()) {
+                predecoded.remove();
+                predecodedPagePos = 0;
+            }
         }
-        return start == 0 && end == page.size() ? page : new ArrayList<>(page.subList(start, end));
+        return records;
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static <K, V> List<ConsumerRecord<K, V>> pageOf(List<ConsumerRecord<?, ?>> page) {
+        return (List) page;
     }
 
     // Called on a decoder thread.
