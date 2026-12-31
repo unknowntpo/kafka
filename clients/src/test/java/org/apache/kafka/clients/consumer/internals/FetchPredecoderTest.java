@@ -276,7 +276,8 @@ public class FetchPredecoderTest {
             predecoder.submit(before);
             // all values are deserialized before the application thread asks for them
             assertTrue(values.calls.await(WAIT_MS, TimeUnit.MILLISECONDS));
-            assertEquals(2 * RECORDS_PER_BATCH, before.fetchRecords(CONFIG, deserializers, 100).size());
+            // the decode ends shortly after its last value
+            assertEquals(ALL_OFFSETS, readAll(before, deserializers));
             assertDecodedOnDecoderThreads(values.threads);
 
             predecoder.close();
@@ -581,7 +582,7 @@ public class FetchPredecoderTest {
                 predecoder.submit(fetch);
             }
             TestUtils.waitForCondition(() -> largeValues.decodedBytes.get() > limit
-                            || predecoder.queuedDecodes() > 0 && largeValues.allDecodersWait(2), WAIT_MS,
+                            || predecoder.queuedDecodes() > 0 && allDecoderThreadsWait(), WAIT_MS,
                     "the decoders should stop at the limit");
             assertTrue(largeValues.decodedBytes.get() <= limit, largeValues.decodedBytes.get() + " bytes were decoded");
 
@@ -679,6 +680,13 @@ public class FetchPredecoderTest {
     private static <K, V> FetchCollector<K, V> collector(ConsumerSubscriptionState subscriptions, Deserializers<K, V> deserializers) {
         return new FetchCollector<>(new LogContext(), mock(ConsumerMetadata.class), subscriptions, CONFIG, deserializers,
                 mock(FetchMetricsManager.class), new MockTime());
+    }
+
+    private static boolean allDecoderThreadsWait() {
+        List<Thread> decoders = Thread.getAllStackTraces().keySet().stream()
+                .filter(thread -> thread.getName().startsWith("consumer-fetch-decoder-"))
+                .collect(Collectors.toList());
+        return !decoders.isEmpty() && decoders.stream().allMatch(thread -> thread.getState() == Thread.State.WAITING);
     }
 
     private static void assertDecodedOnDecoderThreads(Set<String> threads) {
@@ -873,23 +881,16 @@ public class FetchPredecoderTest {
         }
     }
 
-    /** Deserializers for large values. They count the bytes and remember the decoder threads. */
+    /** Deserializers for large values. They count the decoded bytes. */
     private static final class LargeValues {
         static final int VALUE_BYTES = 256 * 1024;
         final AtomicLong decodedBytes = new AtomicLong();
-        final Set<Thread> decoders = ConcurrentHashMap.newKeySet();
         final Deserializers<byte[], byte[]> deserializers =
                 new Deserializers<>(new ByteArrayDeserializer(), this::deserialize, null);
 
         private byte[] deserialize(String topic, byte[] data) {
             decodedBytes.addAndGet(data.length);
-            if (Thread.currentThread().getName().startsWith("consumer-fetch-decoder-"))
-                decoders.add(Thread.currentThread());
             return data;
-        }
-
-        boolean allDecodersWait(int threads) {
-            return decoders.size() == threads && decoders.stream().allMatch(t -> t.getState() == Thread.State.WAITING);
         }
     }
 
