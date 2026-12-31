@@ -467,7 +467,7 @@ public abstract class AbstractFetch implements Closeable {
         Set<Integer> nodeIds = new HashSet<>();
         nodes.values().forEach(node -> nodeIds.add(node.id()));
         UndeliveredLimit.Plan plan = fetchBuffer.limit().plan(nodeIds, fetchConfig.maxBytes);
-        Map<Integer, Set<TopicPartition>> waitingForRoom = new HashMap<>();
+        Set<Integer> nodesWithoutRoom = new HashSet<>();
         requestMaxBytes.clear();
         boolean staleInFront = false;
 
@@ -495,7 +495,7 @@ public abstract class AbstractFetch implements Closeable {
                 log.trace("Skipping fetch for partition {} because its leader node {} hosts buffered partitions", partition, node);
             } else if (prefetch() && requestMaxBytes.computeIfAbsent(node.id(), plan::maxBytes) == 0) {
                 log.trace("Skipping fetch for partition {} because the data of node {} that waits uses its quota", partition, node);
-                waitingForRoom.computeIfAbsent(node.id(), id -> new HashSet<>()).add(partition);
+                nodesWithoutRoom.add(node.id());
             } else {
                 // if there is a leader and no in-flight requests, issue a new fetch
                 FetchSessionHandler.Builder builder = fetchable.computeIfAbsent(node, k -> {
@@ -524,9 +524,9 @@ public abstract class AbstractFetch implements Closeable {
         // A node with data that the application can read gets room when that data is read. It often waits like this, so
         // the network thread must not look through all the buffered data each time.
         if (!staleInFront)
-            nodesOfBuffered.values().forEach(node -> waitingForRoom.remove(node.id()));
+            nodesOfBuffered.values().forEach(node -> nodesWithoutRoom.remove(node.id()));
         // The next poll then drops the data that is in the way, and the fetch can be sent.
-        if (fetchBuffer.askToDropData(waitingForRoom, prefetch() && staleInFront, subscriptions))
+        if (fetchBuffer.askToDropData(partitionsOf(nodesWithoutRoom, nodes), prefetch() && staleInFront, subscriptions))
             fetchBuffer.wakeup();
 
         // If no request can be sent but a fetchable partition has buffered data, this is a safe point to wake
@@ -537,6 +537,17 @@ public abstract class AbstractFetch implements Closeable {
         // While a decoder thread works on the next fetch there is no progress either, and its end wakes the buffer.
         boolean hasConsumableBufferedData = fetchBuffer.hasReadyFetch(subscriptions::isFetchable);
         return new FetchRequestPreparationResult(convert(fetchable), fetchable.isEmpty() && hasConsumableBufferedData);
+    }
+
+    private static Map<Integer, Set<TopicPartition>> partitionsOf(Set<Integer> nodeIds, Map<TopicPartition, Node> nodes) {
+        if (nodeIds.isEmpty())
+            return Map.of();
+        Map<Integer, Set<TopicPartition>> partitions = new HashMap<>();
+        nodes.forEach((partition, node) -> {
+            if (nodeIds.contains(node.id()))
+                partitions.computeIfAbsent(node.id(), id -> new HashSet<>()).add(partition);
+        });
+        return partitions;
     }
 
     /**
