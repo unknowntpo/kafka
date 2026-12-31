@@ -313,6 +313,7 @@ public class CompletedFetch {
         } finally {
             cachedRecordException = null;
             deferredException = null;
+            releaseReservedBytes(reservedBytes);
             releaseResponse();
         }
     }
@@ -637,8 +638,10 @@ public class CompletedFetch {
         predecodedBytes[predecodedCount++] = bytesRead;
     }
 
-    // Called on a decoder thread. Reserves in larger steps, because all decoder threads share the limit.
-    private boolean reserveFor(Record record) {
+    // Only a decoder thread reserves. It does so in larger steps, because all decoder threads share the limit.
+    private boolean reserveFor(Record record, boolean quiet) {
+        if (!quiet)
+            return true;
         long missing = (long) bytesRead + record.sizeInBytes() - reservedBytes;
         if (missing <= 0)
             return true;
@@ -676,7 +679,7 @@ public class CompletedFetch {
         reuseRecords = deserializers.simple();
 
         try {
-            for (int i = 0; i < maxRecords && !(quiet && mustStopDecoding()); i++) {
+            for (int i = 0; i < maxRecords && !mustStopDecoding(quiet); i++) {
                 // Only move to next record if there was no exception in the last fetch. Otherwise, we should
                 // use the last record to do deserialization again.
                 if (cachedRecordException == null) {
@@ -685,7 +688,7 @@ public class CompletedFetch {
                     corruptLastRecord = false;
                 }
 
-                if (lastRecord == null || quiet && !reserveFor(lastRecord))
+                if (lastRecord == null || !reserveFor(lastRecord, quiet))
                     break;
 
                 // lastEpoch is the leader epoch of the current batch, so all its records can share it
@@ -724,9 +727,9 @@ public class CompletedFetch {
         return records;
     }
 
-    // Called on a decoder thread.
-    private boolean mustStopDecoding() {
-        return isConsumed || Thread.currentThread().isInterrupted();
+    // Only a decoder thread stops early.
+    private boolean mustStopDecoding(boolean quiet) {
+        return quiet && (isConsumed || Thread.currentThread().isInterrupted());
     }
 
     /**

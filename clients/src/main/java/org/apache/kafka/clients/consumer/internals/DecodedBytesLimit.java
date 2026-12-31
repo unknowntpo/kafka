@@ -18,6 +18,9 @@ package org.apache.kafka.clients.consumer.internals;
 
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Limits the bytes of the records that the decoder threads of one consumer have decoded and that {@code poll()} has
@@ -29,6 +32,8 @@ final class DecodedBytesLimit {
     private final long limit;
     private final AtomicLong reserved = new AtomicLong();
     private final AtomicInteger waiters = new AtomicInteger();
+    private final Lock lock = new ReentrantLock();
+    private final Condition roomFreed = lock.newCondition();
 
     /**
      * @param limit the most bytes that are reserved at once. With 0 or less there is no limit.
@@ -45,14 +50,14 @@ final class DecodedBytesLimit {
     void awaitRoom() throws InterruptedException {
         if (hasRoom())
             return;
-        synchronized (this) {
-            waiters.incrementAndGet();
-            try {
-                while (!hasRoom())
-                    wait();
-            } finally {
-                waiters.decrementAndGet();
-            }
+        lock.lockInterruptibly();
+        waiters.incrementAndGet();
+        try {
+            while (!hasRoom())
+                roomFreed.await();
+        } finally {
+            waiters.decrementAndGet();
+            lock.unlock();
         }
     }
 
@@ -79,8 +84,11 @@ final class DecodedBytesLimit {
         reserved.addAndGet(-bytes);
         // A waiter is counted before it checks for room, so either it sees the room or it is woken up here.
         if (waiters.get() > 0 && hasRoom()) {
-            synchronized (this) {
-                notifyAll();
+            lock.lock();
+            try {
+                roomFreed.signalAll();
+            } finally {
+                lock.unlock();
             }
         }
     }
