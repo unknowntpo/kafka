@@ -76,7 +76,11 @@ public class FetchBuffer implements AutoCloseable {
 
     /** A summary of the buffered data of one partition. It decides whether and where a prefetch is sent. */
     static final class BufferedState {
-        /** Where the first data starts. If this is not the position of the partition, the data is stale. */
+        /**
+         * Where the first data starts. If this is not the position of the partition, the data is stale. It is -1 while
+         * the application reads the first data, because then both change all the time. The next poll finds out itself
+         * whether that data is stale.
+         */
         long firstOffset;
         long prefetchOffset;
         long bytes;
@@ -100,7 +104,7 @@ public class FetchBuffer implements AutoCloseable {
     private void addBufferedState(Map<TopicPartition, BufferedState> states, CompletedFetch cf) {
         BufferedState state = states.computeIfAbsent(cf.partition, tp -> {
             BufferedState first = new BufferedState();
-            first.firstOffset = cf.nextFetchOffset();
+            first.firstOffset = cf == nextInLineFetch ? -1 : cf.nextFetchOffset();
             return first;
         });
         state.prefetchOffset = Math.max(state.prefetchOffset, cf.prefetchOffset);

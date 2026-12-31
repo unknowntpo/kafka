@@ -476,7 +476,8 @@ public abstract class AbstractFetch implements Closeable {
             Node node = entry.getValue();
             ConsumerSubscriptionState.FetchPosition position = positionForPartition(partition);
             FetchBuffer.BufferedState bufferedState = buffered.get(partition);
-            staleInFront |= bufferedState != null && bufferedState.firstOffset != position.offset;
+            staleInFront |= bufferedState != null && bufferedState.firstOffset >= 0
+                    && bufferedState.firstOffset != position.offset;
 
             if (isUnavailable(node)) {
                 maybeThrowAuthFailure(node);

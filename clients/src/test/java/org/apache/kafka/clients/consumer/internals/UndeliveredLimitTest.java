@@ -642,6 +642,24 @@ public class UndeliveredLimitTest {
         assertTrue(consumer.takeWakeup(), "the rest of the fetch can be read");
     }
 
+    /**
+     * The network thread looks at the data while the application reads it. Between the records and the new position, the
+     * data looks as if it does not continue from the position. It is not stale.
+     */
+    @Test
+    public void testDataThatIsBeingReadIsNotStale() {
+        Consumer consumer = new Consumer();
+        FullResponseBroker broker = new FullResponseBroker(consumer, 0, partitions(0, 2));
+        ApplicationInTheMiddleOfAPoll application = new ApplicationInTheMiddleOfAPoll(consumer);
+        consumer.start();
+        broker.answer(consumer.sendFetches());
+        application.takeRecordsButKeepThePosition();
+        consumer.takeWakeup();
+
+        assertEquals(Set.of(0), consumer.sendFetches().keySet());
+        assertFalse(consumer.takeWakeup(), "woken up to drop the data that is being read");
+    }
+
     /** The parts of a consumer that send fetches and return records, without threads. */
     private static final class Consumer {
         final ConsumerSubscriptionState subscriptions = new ConsumerSubscriptionState(new LogContext(), AutoOffsetResetStrategy.EARLIEST);
@@ -918,6 +936,20 @@ public class UndeliveredLimitTest {
                 consumer.seek(tp, offset);
                 consumer.nextOffsets.put(tp, offset);
             });
+        }
+    }
+
+    /** An application whose poll has taken records out of the buffer and has not moved its position yet. */
+    private static final class ApplicationInTheMiddleOfAPoll {
+        private final Consumer consumer;
+
+        ApplicationInTheMiddleOfAPoll(Consumer consumer) {
+            this.consumer = consumer;
+        }
+
+        void takeRecordsButKeepThePosition() {
+            consumer.read(1);
+            assertEquals(1, consumer.buffer.nextInLineFetch().fetchRecords(Consumer.config(1), consumer.deserializers, 1).size());
         }
     }
 
