@@ -273,6 +273,9 @@ public class CompletedFetch {
                     recordAggregatedMetrics(0, 0);
                     return;
                 }
+                // another thread has dropped it at the same moment
+                if (owner.get() == DROPPED)
+                    return;
             }
             closeDecodeState();
             if (predecodedCount > 0) {
