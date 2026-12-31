@@ -742,7 +742,10 @@ public class CompletedFetch {
     }
 
     // Called on a decoder thread.
-    private void addPredecoded(ConsumerRecord<?, ?> record, int maxPageSize) {
+    private void addPredecoded(ConsumerRecord<?, ?> record, long memory, int maxPageSize) {
+        decodedMemory += (int) memory;
+        if (lastRecord.headers().length > 0)
+            countedArray = decompressionArrayInUse();
         List<ConsumerRecord<?, ?>> page = predecoded.peekLast();
         if (page == null || page.size() >= maxPageSize) {
             page = new ArrayList<>();
@@ -760,24 +763,34 @@ public class CompletedFetch {
         predecodedMemory[predecodedCount++] = decodedMemory;
     }
 
-    // Called on a decoder thread. It reserves in larger steps, because all decoder threads share the limit.
-    private boolean reserveFor(long memory) {
+    /**
+     * Reserves the memory of the last record, in larger steps, because all decoder threads share the limit. Only a decoder
+     * thread reserves.
+     *
+     * @return the memory, or -1 if there is no record or it does not fit into the limit
+     */
+    private long reserveMemory(boolean quiet) {
+        if (lastRecord == null)
+            return -1;
+        if (!quiet)
+            return 0;
+        long memory = memoryOf(lastRecord);
         long missing = decodedMemory + memory - reservedBytes;
         if (missing <= 0)
-            return true;
+            return memory;
         long step = Math.max(missing, RESERVE_STEP_BYTES);
         if (!decodedBytesLimit.tryReserve(step)) {
             step = missing;
             if (!decodedBytesLimit.tryReserve(step)) {
                 if (stats != null)
                     stats.decodedLimitCount.incrementAndGet();
-                return false;
+                return -1;
             }
         }
         reservedBytes += step;
         if (stats != null)
             stats.addDecoded(step);
-        return true;
+        return memory;
     }
 
     /**
@@ -789,15 +802,17 @@ public class CompletedFetch {
         int headers = record.headers().length;
         if (headers > 0) {
             memory += (long) headers * HEADER_OVERHEAD_BYTES;
-            if (!(records instanceof DefaultRecordBatch.ReusingRecordIterator))
-                memory += record.sizeInBytes();
-            else {
-                byte[] array = ((DefaultRecordBatch.ReusingRecordIterator) records).decompressionArray();
-                if (array != null && array != countedArray)
-                    memory += array.length;
-            }
+            byte[] array = decompressionArrayInUse();
+            if (array != null && array != countedArray)
+                memory += array.length;
         }
         return memory;
+    }
+
+    // Null if the records are not read from such an array. Then their headers point into the response, which counts too.
+    private byte[] decompressionArrayInUse() {
+        return records instanceof DefaultRecordBatch.ReusingRecordIterator
+                ? ((DefaultRecordBatch.ReusingRecordIterator) records).decompressionArray() : null;
     }
 
     /**
@@ -833,11 +848,8 @@ public class CompletedFetch {
                     corruptLastRecord = false;
                 }
 
-                if (lastRecord == null)
-                    break;
-                // Only a decoder thread reserves.
-                long memory = quiet ? memoryOf(lastRecord) : 0;
-                if (quiet && !reserveFor(memory))
+                long memory = reserveMemory(quiet);
+                if (memory < 0)
                     break;
 
                 // lastEpoch is the leader epoch of the current batch, so all its records can share it
@@ -846,12 +858,9 @@ public class CompletedFetch {
                 recordsRead++;
                 bytesRead += lastRecord.sizeInBytes();
                 nextFetchOffset = lastRecord.offset() + 1;
-                if (quiet) {
-                    decodedMemory += (int) memory;
-                    if (lastRecord.headers().length > 0 && this.records instanceof DefaultRecordBatch.ReusingRecordIterator)
-                        countedArray = ((DefaultRecordBatch.ReusingRecordIterator) this.records).decompressionArray();
-                    addPredecoded(record, fetchConfig.maxPollRecords);
-                } else
+                if (quiet)
+                    addPredecoded(record, memory, fetchConfig.maxPollRecords);
+                else
                     records.add(record);
                 // In some cases, the deserialization may have thrown an exception and the retry may succeed,
                 // we allow user to move forward in this case.
