@@ -83,6 +83,11 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
         }
     }
 
+    // Visible for testing
+    int queuedDecodes() {
+        return executor.getQueue().size();
+    }
+
     @Override
     public void close() {
         executor.shutdownNow();

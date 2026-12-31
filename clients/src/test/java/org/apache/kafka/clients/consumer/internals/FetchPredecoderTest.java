@@ -30,6 +30,7 @@ import org.apache.kafka.common.record.internal.MemoryRecordsBuilder;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.Deserializer;
 import org.apache.kafka.common.serialization.IntegerDeserializer;
+import org.apache.kafka.common.utils.MockTime;
 import org.apache.kafka.common.utils.internals.BufferSupplier;
 import org.apache.kafka.common.utils.internals.LogContext;
 import org.apache.kafka.test.TestUtils;
@@ -374,6 +375,108 @@ public class FetchPredecoderTest {
         assertTrue(fetch.isExhausted());
     }
 
+    /**
+     * A seek makes a fetch stale while it waits for a decoder. The fetch is thrown away, and then no decoder decodes
+     * it, its part of the response is released, and its metrics are recorded once.
+     */
+    @Test
+    public void testSeekCancelsTheQueuedDecodeOfTheOldPosition() throws Exception {
+        ConsumerSubscriptionState subscriptions = assignedAtOffsetZero();
+        assertStaleFetchIsNotDecoded(subscriptions, () -> subscriptions.seek(TP, 100));
+    }
+
+    @Test
+    public void testReassignmentCancelsTheQueuedDecodeOfTheOldAssignment() throws Exception {
+        ConsumerSubscriptionState subscriptions = assignedAtOffsetZero();
+        assertStaleFetchIsNotDecoded(subscriptions, () -> {
+            subscriptions.assignFromUser(Set.of(new TopicPartition("topic", 1)));
+            subscriptions.assignFromUser(Set.of(TP));
+        });
+    }
+
+    private void assertStaleFetchIsNotDecoded(ConsumerSubscriptionState subscriptions, Runnable makeStale) throws Exception {
+        BlockedDecoder blockedDecoder = new BlockedDecoder();
+        try {
+            FetchBuffer buffer = new FetchBuffer(new LogContext());
+            buffer.setAddListener(blockedDecoder.predecoder::submit);
+            FetchMetricsAggregator staleMetrics = mock(FetchMetricsAggregator.class);
+            ByteBuffer response = pool.tryAllocate(SIZE);
+            writeBatches(response, Compression.NONE, 1, i -> "stale".getBytes());
+            ReceiveBufferPool.Lease staleLease = spy(new ReceiveBufferPool.Lease(pool));
+            buffer.add(newFetch(response, staleMetrics, staleLease));
+            assertEquals(1, blockedDecoder.predecoder.queuedDecodes());
+
+            makeStale.run();
+            assertTrue(collector(subscriptions, blockedDecoder.deserializers).collectFetch(buffer).isEmpty());
+
+            assertEquals(0, blockedDecoder.predecoder.queuedDecodes());
+            // once by the creator of the lease and once by the stale fetch
+            verify(staleLease, times(2)).release();
+            verify(staleMetrics, times(1)).record(TP, 0, 0);
+            blockedDecoder.unblock();
+            // there is one decoder thread, so the stale fetch would have been decoded before this one
+            blockedDecoder.decode("fresh");
+            assertFalse(blockedDecoder.values.decoded.contains("stale"));
+        } finally {
+            blockedDecoder.close();
+        }
+    }
+
+    /** The application thread decodes a fetch that still waits for a decoder. The decoder has nothing left to do. */
+    @Test
+    public void testFetchDecodedByTheApplicationThreadLeavesTheQueue() throws Exception {
+        BlockedDecoder blockedDecoder = new BlockedDecoder();
+        try {
+            CompletedFetch fetch = newFetch(i -> "queued".getBytes(), 1, Compression.NONE);
+            blockedDecoder.predecoder.submit(fetch);
+            assertEquals(1, blockedDecoder.predecoder.queuedDecodes());
+
+            assertEquals(RECORDS_PER_BATCH, fetch.fetchRecords(CONFIG, blockedDecoder.deserializers, 100).size());
+
+            assertEquals(0, blockedDecoder.predecoder.queuedDecodes());
+        } finally {
+            blockedDecoder.close();
+        }
+    }
+
+    /** When the queue is full, the fetches that did not fit are decoded by the application thread. */
+    @Test
+    public void testFullQueueLeavesFetchesToTheApplicationThread() throws Exception {
+        BlockedDecoder blockedDecoder = new BlockedDecoder();
+        try {
+            ByteBuffer records = ByteBuffer.allocate(1024);
+            writeBatches(records, Compression.NONE, 1, i -> "live".getBytes());
+            FetchMetricsAggregator metrics = mock(FetchMetricsAggregator.class);
+            List<CompletedFetch> fetches = new ArrayList<>();
+            for (int i = 0; i < 2000; i++) {
+                CompletedFetch fetch = newFetch(records, metrics, null);
+                fetches.add(fetch);
+                blockedDecoder.predecoder.submit(fetch);
+            }
+
+            assertTrue(blockedDecoder.predecoder.queuedDecodes() < 1000,
+                    blockedDecoder.predecoder.queuedDecodes() + " decodes are queued");
+
+            for (CompletedFetch fetch : fetches)
+                assertEquals(List.of(0L, 1L, 2L, 3L, 4L),
+                        offsets(fetch.fetchRecords(CONFIG, blockedDecoder.deserializers, 100)));
+        } finally {
+            blockedDecoder.close();
+        }
+    }
+
+    private static ConsumerSubscriptionState assignedAtOffsetZero() {
+        ConsumerSubscriptionState subscriptions = new ConsumerSubscriptionState(new LogContext(), AutoOffsetResetStrategy.NONE);
+        subscriptions.assignFromUser(Set.of(TP));
+        subscriptions.seek(TP, 0);
+        return subscriptions;
+    }
+
+    private static <K, V> FetchCollector<K, V> collector(ConsumerSubscriptionState subscriptions, Deserializers<K, V> deserializers) {
+        return new FetchCollector<>(new LogContext(), mock(ConsumerMetadata.class), subscriptions, CONFIG, deserializers,
+                mock(FetchMetricsManager.class), new MockTime());
+    }
+
     private static void assertDecodedOnDecoderThreads(Set<String> threads) {
         assertFalse(threads.isEmpty());
         for (String thread : threads)
@@ -535,6 +638,57 @@ public class FetchPredecoderTest {
         @Override
         public void close() {
             delegate.close();
+        }
+    }
+
+    /** A {@link FetchPredecoder} whose only thread is busy with another fetch until {@link #unblock()}. */
+    private final class BlockedDecoder {
+        final BlockingDeserializer values = new BlockingDeserializer();
+        final Deserializers<byte[], byte[]> deserializers = new Deserializers<>(new ByteArrayDeserializer(), values, null);
+        final FetchPredecoder<byte[], byte[]> predecoder = new FetchPredecoder<>(CONFIG, deserializers, 1);
+
+        BlockedDecoder() throws InterruptedException {
+            predecoder.submit(newFetch(i -> BlockingDeserializer.BLOCK.getBytes(), 1, Compression.NONE));
+            assertTrue(values.blocked.await(WAIT_MS, TimeUnit.MILLISECONDS));
+        }
+
+        void unblock() {
+            values.proceed.countDown();
+        }
+
+        /** Lets the decoder thread decode a new fetch with the given value, and waits until it has done so. */
+        void decode(String value) throws InterruptedException {
+            predecoder.submit(newFetch(i -> value.getBytes(), 1, Compression.NONE));
+            TestUtils.waitForCondition(() -> values.decoded.contains(value), WAIT_MS, "the fetch should be decoded");
+        }
+
+        void close() {
+            unblock();
+            predecoder.close();
+            deserializers.close();
+        }
+    }
+
+    /** Keeps the values it decoded. It waits for {@link #proceed} before it returns the value {@link #BLOCK}. */
+    private static final class BlockingDeserializer implements Deserializer<byte[]> {
+        static final String BLOCK = "block";
+        final Set<String> decoded = ConcurrentHashMap.newKeySet();
+        final CountDownLatch blocked = new CountDownLatch(1);
+        final CountDownLatch proceed = new CountDownLatch(1);
+
+        @Override
+        public byte[] deserialize(String topic, byte[] data) {
+            String value = new String(data);
+            if (value.equals(BLOCK)) {
+                blocked.countDown();
+                try {
+                    assertTrue(proceed.await(WAIT_MS, TimeUnit.MILLISECONDS));
+                } catch (InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+            decoded.add(value);
+            return data;
         }
     }
 
