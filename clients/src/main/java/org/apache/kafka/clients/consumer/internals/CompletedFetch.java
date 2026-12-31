@@ -112,6 +112,8 @@ public class CompletedFetch {
     private static final int APP = 3;
     private static final int DROPPED = 4;
     private final AtomicInteger owner = new AtomicInteger(IDLE);
+    // Where this fetch is counted for measurements. Null until it is in a fetch buffer.
+    private volatile FetchBufferStats.BufferedFetch counted;
     // Removes this fetch from the queue of the decoder threads. Null if it was never queued.
     private volatile Runnable queuedDecodeCancellation;
     // Called when a running decode is done. Null if nobody waits for it.
@@ -212,6 +214,11 @@ public class CompletedFetch {
         return appLastEpoch;
     }
 
+    /** Counts this fetch until it is drained. Called once, before the fetch is shared with other threads. */
+    void countIn(FetchBufferStats stats) {
+        this.counted = new FetchBufferStats.BufferedFetch(stats, sizeInBytes);
+    }
+
     boolean isInitialized() {
         return initialized;
     }
@@ -267,6 +274,8 @@ public class CompletedFetch {
         if (!isConsumed) {
             // Set first, so that a running decode stops at the next record.
             this.isConsumed = true;
+            if (counted != null)
+                counted.remove();
             while (!takeOwnership()) {
                 if (owner.compareAndSet(DECODING, DROPPED)) {
                     // no record of a fetch that is still being decoded was handed out
@@ -306,6 +315,8 @@ public class CompletedFetch {
         if (bytes > 0) {
             reservedBytes -= bytes;
             decodedBytesLimit.release(bytes);
+            if (counted != null)
+                counted.stats.removeUndelivered(bytes);
         }
     }
 
@@ -602,9 +613,12 @@ public class CompletedFetch {
             }
             return records;
         }
+        int bytesBefore = bytesRead;
         try {
             return decode(fetchConfig, deserializers, decompressionBufferSupplier, maxRecords, false, new ArrayList<>());
         } finally {
+            if (counted != null)
+                counted.stats.applicationDecodedBytes.addAndGet(bytesRead - bytesBefore);
             // A drained fetch keeps the position the application thread had, not where a decoder stopped.
             if (!isConsumed)
                 syncAppView();
@@ -651,10 +665,15 @@ public class CompletedFetch {
         long step = Math.max(missing, RESERVE_STEP_BYTES);
         if (!decodedBytesLimit.tryReserve(step)) {
             step = missing;
-            if (!decodedBytesLimit.tryReserve(step))
+            if (!decodedBytesLimit.tryReserve(step)) {
+                if (counted != null)
+                    counted.stats.decodedLimitCount.incrementAndGet();
                 return false;
+            }
         }
         reservedBytes += step;
+        if (counted != null)
+            counted.stats.addUndelivered(step);
         return true;
     }
 

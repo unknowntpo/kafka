@@ -51,7 +51,7 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
     private final ThreadPoolExecutor executor;
     private final DecodedBytesLimit decodedBytesLimit;
 
-    FetchPredecoder(FetchConfig fetchConfig, Deserializers<K, V> deserializers, int threads) {
+    FetchPredecoder(FetchConfig fetchConfig, Deserializers<K, V> deserializers, int threads, FetchBufferStats stats) {
         this.fetchConfig = fetchConfig;
         this.deserializers = deserializers;
         // Measurement switch: the most decoded bytes that wait for poll(). With 0 there is no limit.
@@ -62,7 +62,10 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
             Thread t = new Thread(r, "consumer-fetch-decoder-" + id.getAndIncrement());
             t.setDaemon(true);
             return t;
-        }, new ThreadPoolExecutor.DiscardPolicy());
+        }, (decode, pool) -> {
+            if (!pool.isShutdown())
+                stats.queueFullCount.incrementAndGet();
+        });
         this.executor.allowCoreThreadTimeOut(true);
     }
 
@@ -70,7 +73,8 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
      * @return a decoder with {@code min(4, processors / 2)} threads, at least one, or null if the deserializers
      *         may keep state, in which case the application thread decodes the records
      */
-    static <K, V> FetchPredecoder<K, V> maybeCreate(FetchConfig fetchConfig, Deserializers<K, V> deserializers) {
+    static <K, V> FetchPredecoder<K, V> maybeCreate(FetchConfig fetchConfig, Deserializers<K, V> deserializers,
+                                                    FetchBufferStats stats) {
         if (!deserializers.simple())
             return null;
         // Measurement switch: the number of decoder threads. With 0 the application thread decodes the records.
@@ -78,7 +82,7 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
                 Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2)));
         if (threads <= 0)
             return null;
-        return new FetchPredecoder<>(fetchConfig, deserializers, threads);
+        return new FetchPredecoder<>(fetchConfig, deserializers, threads, stats);
     }
 
     /**

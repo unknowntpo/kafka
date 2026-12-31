@@ -64,6 +64,8 @@ public class FetchBuffer implements AutoCloseable {
 
     private CompletedFetch nextInLineFetch;
 
+    private final FetchBufferStats stats = new FetchBufferStats();
+
     // Partitions whose buffered data was found stale by the application thread. No prefetch is sent for them
     // until a fetch has been sent from the consumed position again.
     private final Set<TopicPartition> prefetchInvalidated = ConcurrentHashMap.newKeySet();
@@ -180,6 +182,7 @@ public class FetchBuffer implements AutoCloseable {
 
         try {
             lock.lock();
+            completedFetches.forEach(cf -> cf.countIn(stats));
             this.completedFetches.addAll(completedFetches);
             wokenup.set(true);
             blockingCondition.signalAll();
@@ -206,6 +209,10 @@ public class FetchBuffer implements AutoCloseable {
         } finally {
             lock.unlock();
         }
+    }
+
+    FetchBufferStats stats() {
+        return stats;
     }
 
     CompletedFetch nextInLineFetch() {

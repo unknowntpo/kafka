@@ -521,7 +521,7 @@ public class AsyncKafkaConsumer<K, V> implements ConsumerDelegate<K, V> {
 
             // This FetchBuffer is shared between the application and network threads.
             this.fetchBuffer = new FetchBuffer(logContext);
-            this.fetchPredecoder = FetchPredecoder.maybeCreate(fetchConfig, deserializers);
+            this.fetchPredecoder = FetchPredecoder.maybeCreate(fetchConfig, deserializers, fetchBuffer.stats());
             if (fetchPredecoder != null)
                 fetchBuffer.setAddListener(fetchPredecoder::submit);
             this.positionsValidator = new PositionsValidator(logContext, time, subscriptions, metadata);
