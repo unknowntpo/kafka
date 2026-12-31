@@ -22,7 +22,6 @@ import java.nio.ByteBuffer;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -32,11 +31,14 @@ import java.util.concurrent.atomic.AtomicInteger;
  * thread as soon as it is buffered. That thread verifies, decompresses and deserializes its records, and the
  * application thread then only takes the decoded records. If the application thread reaches a
  * {@link CompletedFetch} that no decoder has started, it decodes it itself, so it never waits for the queue.
+ * A fetch that does not fit into the queue is left to the application thread as well.
  *
  * <p>The deserializers are called from several threads at once, so this is only used with the deserializers of
  * this project that keep no state between calls, see {@link Deserializers#simple()}.
  */
 final class FetchPredecoder<K, V> implements AutoCloseable {
+
+    private static final int MAX_QUEUED_DECODES = 256;
 
     private final FetchConfig fetchConfig;
     private final Deserializers<K, V> deserializers;
@@ -48,11 +50,12 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
         this.fetchConfig = fetchConfig;
         this.deserializers = deserializers;
         AtomicInteger id = new AtomicInteger();
-        this.executor = new ThreadPoolExecutor(threads, threads, 1, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), r -> {
+        this.executor = new ThreadPoolExecutor(threads, threads, 1, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(MAX_QUEUED_DECODES), r -> {
             Thread t = new Thread(r, "consumer-fetch-decoder-" + id.getAndIncrement());
             t.setDaemon(true);
             return t;
-        });
+        }, new ThreadPoolExecutor.DiscardPolicy());
         this.executor.allowCoreThreadTimeOut(true);
     }
 
@@ -72,15 +75,17 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
     }
 
     /**
-     * Queues the fetch for decoding. Called on the network thread. After {@link #close()} the fetch is not queued,
-     * and the application thread decodes it itself.
+     * Queues the fetch for decoding. Called on the network thread. If the queue is full, or after {@link #close()},
+     * the fetch is not queued, and the application thread decodes it itself. The fetch leaves the queue when another
+     * thread takes or drops it.
      */
     void submit(CompletedFetch completedFetch) {
-        try {
-            executor.execute(() -> completedFetch.predecode(fetchConfig, deserializers, bufferSupplier));
-        } catch (RejectedExecutionException e) {
-            // closed: the application thread decodes this fetch
-        }
+        Runnable decode = () -> completedFetch.predecode(fetchConfig, deserializers, bufferSupplier);
+        completedFetch.setQueuedDecodeCancellation(() -> executor.remove(decode));
+        executor.execute(decode);
+        // Another thread may have taken the fetch before it was in the queue.
+        if (!completedFetch.isWaitingForDecoder())
+            executor.remove(decode);
     }
 
     // Visible for testing

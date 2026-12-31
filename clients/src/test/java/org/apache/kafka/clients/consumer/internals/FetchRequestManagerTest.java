@@ -360,9 +360,8 @@ public class FetchRequestManagerTest {
 
     /**
      * A fetch that {@link FetchCollector#initialize(CompletedFetch)} throws away, here because its partition waits
-     * for an offset reset, is removed from the buffer without {@link CompletedFetch#drain()}. Its part of the lease
-     * is never released, so the buffer of the whole response never goes back to the pool and is collected as
-     * without the pool.
+     * for an offset reset, releases its part of the lease. It was dropped before its end, so the buffer of the whole
+     * response does not go back to the pool, and the pool stops tracking it.
      */
     @Test
     public void testReceiveBufferIsNotReusedWhenAFetchIsThrownAwayBeforeItIsRead() {
@@ -389,8 +388,8 @@ public class FetchRequestManagerTest {
             assertEquals(3, consumed.size());
             assertFalse(fetcher.hasCompletedFetches());
 
-            assertFalse(tp0Fetch.isConsumed());
-            assertTrue(pool.handedOut(response.array()));
+            assertTrue(tp0Fetch.isConsumed());
+            assertFalse(pool.handedOut(response.array()));
             assertEquals(0, pool.retainedBytes());
         } finally {
             pool.close();

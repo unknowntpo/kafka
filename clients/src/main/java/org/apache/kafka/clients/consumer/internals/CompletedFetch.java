@@ -99,6 +99,7 @@ public class CompletedFetch {
     private volatile boolean isConsumed = false;
     private boolean exhausted = false;
     private boolean initialized = false;
+    private boolean metricsRecorded = false;
 
     // The owner of the decode state: nobody yet (IDLE), a decoder thread (DECODING), the application thread
     // after a decoder has finished (DONE), or the application thread (APP).
@@ -107,6 +108,8 @@ public class CompletedFetch {
     private static final int DONE = 2;
     private static final int APP = 3;
     private final AtomicInteger owner = new AtomicInteger(IDLE);
+    // Removes this fetch from the queue of the decoder threads. Null if it was never queued.
+    private volatile Runnable queuedDecodeCancellation;
     // Records decoded by a decoder thread and not yet handed out. Null when there are none.
     private List<ConsumerRecord<?, ?>> predecoded;
     // predecodedBytes[i] is the value of bytesRead after the decoder decoded predecoded.get(i)
@@ -225,9 +228,13 @@ public class CompletedFetch {
 
     /**
      * After each partition is parsed, we update the current metric totals with the total bytes
-     * and number of records parsed. After all partitions have reported, we write the metric.
+     * and number of records parsed. After all partitions have reported, we write the metric. Only the first call for
+     * this partition counts.
      */
     void recordAggregatedMetrics(int bytes, int records) {
+        if (metricsRecorded)
+            return;
+        metricsRecorded = true;
         metricAggregator.record(partition, bytes, records);
     }
 
@@ -268,8 +275,12 @@ public class CompletedFetch {
      * waits until it is done. Called by the application thread, and by the thread that drains this fetch.
      */
     private void takeOwnership() {
-        if (owner.get() == IDLE && owner.compareAndSet(IDLE, APP))
+        if (owner.get() == IDLE && owner.compareAndSet(IDLE, APP)) {
+            Runnable cancellation = queuedDecodeCancellation;
+            if (cancellation != null)
+                cancellation.run();
             return;
+        }
         if (owner.get() != DECODING)
             return;
         // An interrupt would make parkNanos return at once, so it is cleared while waiting and set again after.
@@ -280,6 +291,18 @@ public class CompletedFetch {
         }
         if (interrupted)
             Thread.currentThread().interrupt();
+    }
+
+    /**
+     * Sets what removes this fetch from the queue of the decoder threads. It runs when another thread takes or drops
+     * this fetch before a decoder has started on it.
+     */
+    void setQueuedDecodeCancellation(Runnable cancellation) {
+        this.queuedDecodeCancellation = cancellation;
+    }
+
+    boolean isWaitingForDecoder() {
+        return owner.get() == IDLE;
     }
 
     /**

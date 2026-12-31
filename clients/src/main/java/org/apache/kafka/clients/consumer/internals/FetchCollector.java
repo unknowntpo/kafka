@@ -115,8 +115,10 @@ public class FetchCollector<K, V> {
                         try {
                             CompletedFetch initialized = initialize(completedFetch);
                             // A response that is thrown away leaves a gap, so data fetched after it is stale too
-                            if (initialized == null)
+                            if (initialized == null) {
                                 fetchBuffer.invalidatePrefetch(completedFetch.partition);
+                                completedFetch.drain();
+                            }
                             fetchBuffer.setNextInLineFetch(initialized);
                         } catch (Exception e) {
                             // Remove a completedFetch upon a parse with exception if (1) it contains no completedFetch, and
@@ -124,8 +126,10 @@ public class FetchCollector<K, V> {
                             // The first condition ensures that the completedFetches is not stuck with the same completedFetch
                             // in cases such as the TopicAuthorizationException, and the second condition ensures that no
                             // potential data loss due to an exception in a following record.
-                            if (fetch.isEmpty() && FetchResponse.recordsOrFail(completedFetch.partitionData).sizeInBytes() == 0)
+                            if (fetch.isEmpty() && FetchResponse.recordsOrFail(completedFetch.partitionData).sizeInBytes() == 0) {
                                 fetchBuffer.poll();
+                                completedFetch.drain();
+                            }
 
                             throw e;
                         }
