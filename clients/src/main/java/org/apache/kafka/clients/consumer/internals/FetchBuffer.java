@@ -24,6 +24,7 @@ import org.apache.kafka.common.utils.internals.LogContext;
 
 import org.slf4j.Logger;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -166,7 +167,7 @@ public class FetchBuffer implements AutoCloseable {
 
     /**
      * Sets the listener that is told about each newly received fetch that {@link #add(CompletedFetch)} buffers. It
-     * is called on the thread that adds the fetch, without a lock. Fetches that {@link #addAll(Collection)} puts
+     * is called on the thread that adds the fetch, without a lock. Fetches that {@link #putBack(Collection)} puts
      * back, such as those of paused partitions, are not new and the listener is not told about them.
      */
     void setAddListener(Consumer<CompletedFetch> listener) {
@@ -180,6 +181,26 @@ public class FetchBuffer implements AutoCloseable {
         try {
             lock.lock();
             this.completedFetches.addAll(completedFetches);
+            wokenup.set(true);
+            blockingCondition.signalAll();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Puts fetches that were taken out of the buffer back in front of it, in the given order.
+     */
+    void putBack(Collection<CompletedFetch> takenFetches) {
+        if (takenFetches.isEmpty())
+            return;
+
+        try {
+            lock.lock();
+            List<CompletedFetch> laterFetches = new ArrayList<>(completedFetches);
+            completedFetches.clear();
+            completedFetches.addAll(takenFetches);
+            completedFetches.addAll(laterFetches);
             wokenup.set(true);
             blockingCondition.signalAll();
         } finally {

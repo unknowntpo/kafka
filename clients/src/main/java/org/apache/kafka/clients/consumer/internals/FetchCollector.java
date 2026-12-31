@@ -103,6 +103,14 @@ public class FetchCollector<K, V> {
                     if (completedFetch == null)
                         break;
 
+                    if (hasRecordsOfPausedPartition(completedFetch)) {
+                        // The position of the partition may still be inside an earlier fetch that was set aside. It
+                        // is checked only after the partition is resumed, so this fetch is not taken for a stale one.
+                        pausedCompletedFetches.add(completedFetch);
+                        fetchBuffer.poll();
+                        continue;
+                    }
+
                     if (!completedFetch.isInitialized()) {
                         try {
                             CompletedFetch initialized = initialize(completedFetch);
@@ -142,12 +150,18 @@ public class FetchCollector<K, V> {
             if (fetch.isEmpty())
                 throw e;
         } finally {
-            // add any polled completed fetches for paused partitions back to the completed fetches queue to be
-            // re-evaluated in the next poll
-            fetchBuffer.addAll(pausedCompletedFetches);
+            // put any polled completed fetches for paused partitions back in front of the completed fetches queue, so
+            // that they stay ahead of later fetches of the same partition, to be re-evaluated in the next poll
+            fetchBuffer.putBack(pausedCompletedFetches);
         }
 
         return fetch;
+    }
+
+    // An error response has no records to keep, so it is handled while the partition is paused.
+    private boolean hasRecordsOfPausedPartition(final CompletedFetch completedFetch) {
+        return completedFetch.partitionData.errorCode() == Errors.NONE.code()
+                && subscriptions.isPaused(completedFetch.partition);
     }
 
     private Fetch<K, V> fetchRecords(final FetchBuffer fetchBuffer, final CompletedFetch nextInLineFetch, int maxRecords) {
