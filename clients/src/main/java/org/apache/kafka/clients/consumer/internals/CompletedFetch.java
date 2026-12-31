@@ -80,7 +80,7 @@ public class CompletedFetch {
     static final int RECORD_OVERHEAD_BYTES = 160;
     /** The same for each header of a record. */
     static final int HEADER_OVERHEAD_BYTES = 160;
-    /** A batch that is larger than this when it is decompressed is read as a stream, not into one array. */
+    /** A batch that is larger than this when it is decompressed is decompressed in parts. */
     static final int MAX_DECOMPRESSION_ARRAY_BYTES = 1024 * 1024;
 
     final TopicPartition partition;
@@ -349,9 +349,10 @@ public class CompletedFetch {
     private void releaseReservedBytes(long bytes) {
         if (bytes > 0) {
             reservedBytes -= bytes;
-            decodedBytesLimit.release(bytes);
+            // first, because another decoder may reserve and count these bytes as soon as they are released
             if (stats != null)
                 stats.removeDecoded(bytes);
+            decodedBytesLimit.release(bytes);
         }
     }
 
@@ -665,8 +666,7 @@ public class CompletedFetch {
             records = ((DefaultRecordBatch) currentBatch).reusingIterator(bufferSupplier, decompressionArray, MAX_DECOMPRESSION_ARRAY_BYTES);
             // the iterator owns the array until it is closed
             decompressionArray = null;
-        }
-        if (records == null) {
+        } else {
             // The records of this iterator, and their headers, may point into the response.
             responseMayBeReferenced = true;
             records = currentBatch.streamingIterator(bufferSupplier);

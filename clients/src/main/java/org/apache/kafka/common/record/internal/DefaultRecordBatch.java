@@ -22,6 +22,7 @@ import org.apache.kafka.common.compress.Compression;
 import org.apache.kafka.common.errors.CorruptRecordException;
 import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.record.TimestampType;
+import org.apache.kafka.common.utils.Utils;
 import org.apache.kafka.common.utils.internals.BufferSupplier;
 import org.apache.kafka.common.utils.internals.ByteBufferOutputStream;
 import org.apache.kafka.common.utils.internals.ByteUtils;
@@ -371,35 +372,26 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
     }
 
     /**
-     * The same as {@link #reusingIterator(BufferSupplier, byte[])}, but with a bound for the array.
+     * The same as {@link #reusingIterator(BufferSupplier, byte[])}, but with a bound for the array. If the records of a
+     * compressed batch do not fit into it, the array holds a part of them at a time.
      *
-     * @param maxArrayBytes the largest array to decompress the batch into
-     * @return null if the records do not fit into an array of this size. Read them as a stream then.
+     * @param maxArrayBytes the largest array to decompress the batch into. Only one larger record can make it larger.
      */
     public ReusingRecordIterator reusingIterator(BufferSupplier bufferSupplier, byte[] decompressionArray, int maxArrayBytes) {
-        final ByteBuffer records;
-        if (isCompressed()) {
-            records = decompressedRecords(bufferSupplier, decompressionArray, maxArrayBytes);
-            if (records == null)
-                return null;
-        } else {
-            records = this.buffer.duplicate();
+        if (!isCompressed()) {
+            ByteBuffer records = this.buffer.duplicate();
             records.position(RECORDS_OFFSET);
+            return new ReusingRecordIterator(records, null, null);
         }
-        return new ReusingRecordIterator(records, isCompressed() ? records.array() : null);
-    }
-
-    private ByteBuffer decompressedRecords(BufferSupplier bufferSupplier, byte[] decompressionArray, int maxArrayBytes) {
-        if (sizeInBytes() >= maxArrayBytes)
-            return null;
         byte[] out = decompressionArray != null ? decompressionArray
                 : new byte[(int) Math.min(maxArrayBytes, Math.max(1024L, 4L * sizeInBytes()))];
         int size = 0;
-        try (InputStream in = recordInputStream(bufferSupplier)) {
+        InputStream in = recordInputStream(bufferSupplier);
+        try {
             while (true) {
                 if (size == out.length) {
                     if (out.length >= maxArrayBytes)
-                        return null;
+                        return new ReusingRecordIterator(ByteBuffer.wrap(out, 0, size), out, in);
                     out = Arrays.copyOf(out, (int) Math.min(maxArrayBytes, 2L * out.length));
                 }
                 int read = in.read(out, size, out.length - size);
@@ -408,9 +400,18 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
                 size += read;
             }
         } catch (IOException e) {
+            Utils.closeQuietly(in, "record stream");
+            throw new KafkaException("Failed to decompress record stream", e);
+        } catch (RuntimeException | Error e) {
+            Utils.closeQuietly(in, "record stream");
+            throw e;
+        }
+        try {
+            in.close();
+        } catch (IOException e) {
             throw new KafkaException("Failed to decompress record stream", e);
         }
-        return ByteBuffer.wrap(out, 0, size);
+        return new ReusingRecordIterator(ByteBuffer.wrap(out, 0, size), out, null);
     }
 
     @Override
@@ -674,15 +675,18 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
      * The iterator returned by {@link #reusingIterator(BufferSupplier, byte[])}.
      */
     public final class ReusingRecordIterator extends RecordIterator {
-        private final ByteBuffer buffer;
-        private final byte[] decompressionArray;
+        private ByteBuffer buffer;
+        private byte[] decompressionArray;
+        // The rest of the records that are not in the buffer yet, or null if the buffer has all
+        private final InputStream rest;
         private final ReusableRecord record;
         private boolean readHeaders;
 
-        private ReusingRecordIterator(ByteBuffer buffer, byte[] decompressionArray) {
+        private ReusingRecordIterator(ByteBuffer buffer, byte[] decompressionArray, InputStream rest) {
             super();
             this.buffer = buffer;
             this.decompressionArray = decompressionArray;
+            this.rest = rest;
             this.record = new ReusableRecord(buffer);
         }
 
@@ -706,6 +710,8 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
         @Override
         protected Record readNext(long baseOffset, long baseTimestamp, int baseSequence, Long logAppendTime) {
             try {
+                if (rest != null)
+                    fillForNextRecord();
                 record.readFrom(baseOffset, baseTimestamp, baseSequence, logAppendTime);
                 if (record.headers().length > 0)
                     readHeaders = true;
@@ -715,13 +721,70 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
             }
         }
 
-        @Override
-        protected boolean ensureNoneRemaining() {
-            return !buffer.hasRemaining();
+        /** Makes the buffer hold the whole next record, unless the stream ends before. */
+        private void fillForNextRecord() {
+            if (buffer.remaining() < ByteUtils.sizeOfVarint(Integer.MIN_VALUE))
+                fill(ByteUtils.sizeOfVarint(Integer.MIN_VALUE));
+            if (!buffer.hasRemaining())
+                return;
+            int start = buffer.position();
+            long recordBytes;
+            try {
+                int bodyBytes = ByteUtils.readVarint(buffer);
+                recordBytes = (long) buffer.position() - start + bodyBytes;
+            } finally {
+                buffer.position(start);
+            }
+            if (buffer.remaining() < recordBytes)
+                fill(recordBytes);
+        }
+
+        /**
+         * Moves what is left in the buffer to the start of the array and reads more after it. Headers that were read point
+         * into the array, so then a new array is used.
+         */
+        private void fill(long bytes) {
+            int size = buffer.remaining();
+            byte[] from = decompressionArray;
+            byte[] to = readHeaders ? new byte[from.length] : from;
+            System.arraycopy(from, buffer.position(), to, 0, size);
+            try {
+                while (size < bytes || size < to.length) {
+                    // The size of the record may be wrong, so the array grows only while there is data for it.
+                    if (size == to.length)
+                        to = Arrays.copyOf(to, (int) Math.min(Integer.MAX_VALUE - 8, 2L * to.length));
+                    int read = rest.read(to, size, to.length - size);
+                    if (read < 0)
+                        break;
+                    size += read;
+                }
+            } catch (IOException e) {
+                throw new KafkaException("Failed to decompress record stream", e);
+            }
+            decompressionArray = to;
+            buffer = ByteBuffer.wrap(to, 0, size);
+            record.setBuffer(buffer);
         }
 
         @Override
-        public void close() {}
+        protected boolean ensureNoneRemaining() {
+            try {
+                return !buffer.hasRemaining() && (rest == null || rest.read() == -1);
+            } catch (IOException e) {
+                throw new KafkaException("Error checking for remaining bytes after reading batch", e);
+            }
+        }
+
+        @Override
+        public void close() {
+            if (rest != null) {
+                try {
+                    rest.close();
+                } catch (IOException e) {
+                    throw new KafkaException("Failed to close record stream", e);
+                }
+            }
+        }
     }
 
     /**
@@ -731,9 +794,9 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
      * are reused for every record.
      */
     private static final class ReusableRecord implements Record {
-        private final ByteBuffer buffer;
-        private final ByteBuffer keyView;
-        private final ByteBuffer valueView;
+        private ByteBuffer buffer;
+        private ByteBuffer keyView;
+        private ByteBuffer valueView;
         private int sizeInBytes;
         private long offset;
         private long timestamp;
@@ -745,6 +808,10 @@ public class DefaultRecordBatch extends AbstractRecordBatch implements MutableRe
         private Header[] headers;
 
         ReusableRecord(ByteBuffer buffer) {
+            setBuffer(buffer);
+        }
+
+        private void setBuffer(ByteBuffer buffer) {
             this.buffer = buffer;
             this.keyView = buffer.duplicate();
             this.valueView = buffer.duplicate();

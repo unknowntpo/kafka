@@ -37,6 +37,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -525,17 +526,44 @@ public class DefaultRecordBatchTest {
         }
     }
 
-    @Test
-    public void testReusingIteratorStaysWithinTheArrayBound() {
-        MemoryRecords records = MemoryRecords.withRecords(RecordBatch.MAGIC_VALUE_V2, 0L,
-                Compression.lz4().build(), TimestampType.CREATE_TIME, new SimpleRecord(1L, null, new byte[100_000]));
-        DefaultRecordBatch batch = new DefaultRecordBatch(records.buffer());
-        assertTrue(batch.sizeInBytes() < 10_000);
-
-        assertNull(batch.reusingIterator(BufferSupplier.create(), null, 50_000));
-        try (DefaultRecordBatch.ReusingRecordIterator iterator = batch.reusingIterator(BufferSupplier.create(), null, 150_000)) {
-            assertEquals(100_000, iterator.next().valueSize());
-            assertTrue(iterator.decompressionArray().length <= 150_000);
+    /** The array holds a part of the records at a time, and one record is larger than the bound. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testReusingIteratorWithBatchLargerThanTheArray(boolean withHeaders) {
+        int[] sizes = {10, 400, 0, 995, 5000, 3, 700, 700, 1, 1020, 64};
+        SimpleRecord[] simpleRecords = new SimpleRecord[200];
+        for (int i = 0; i < simpleRecords.length; i++) {
+            byte[] value = new byte[sizes[i % sizes.length]];
+            Arrays.fill(value, (byte) i);
+            Header[] headers = withHeaders && i % 3 == 0 ? new Header[] {new RecordHeader("h" + i, ("v" + i).getBytes())} : new Header[0];
+            simpleRecords[i] = new SimpleRecord(1L, ("k" + i).getBytes(), value, headers);
+        }
+        for (CompressionType type : List.of(CompressionType.GZIP, CompressionType.SNAPPY, CompressionType.LZ4, CompressionType.ZSTD)) {
+            DefaultRecordBatch batch = new DefaultRecordBatch(MemoryRecords.withRecords(RecordBatch.MAGIC_VALUE_V2, 0L,
+                    Compression.of(type).build(), TimestampType.CREATE_TIME, simpleRecords).buffer());
+            List<Header[]> headers = new ArrayList<>();
+            byte[] array;
+            try (DefaultRecordBatch.ReusingRecordIterator iterator = batch.reusingIterator(BufferSupplier.create(), null, 1024)) {
+                for (int i = 0; i < simpleRecords.length; i++) {
+                    Record record = iterator.next();
+                    assertEquals(i, record.offset());
+                    assertEquals(simpleRecords[i].key(), record.key());
+                    assertEquals(simpleRecords[i].value(), record.value());
+                    headers.add(record.headers());
+                }
+                assertFalse(iterator.hasNext());
+                assertTrue(iterator.decompressionArray().length < 16 * 1024);
+                assertEquals(withHeaders, iterator.readHeaders());
+                array = iterator.decompressionArray();
+            }
+            // the headers are still right after all records were read
+            for (int i = 0; i < simpleRecords.length; i++)
+                assertArrayEquals(simpleRecords[i].headers(), headers.get(i));
+            if (!withHeaders) {
+                try (DefaultRecordBatch.ReusingRecordIterator iterator = batch.reusingIterator(BufferSupplier.create(), array, 1024)) {
+                    assertEquals(simpleRecords[0].key(), iterator.next().key());
+                }
+            }
         }
     }
 
