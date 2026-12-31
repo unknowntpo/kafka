@@ -571,12 +571,12 @@ public class FetchPredecoderTest {
      */
     @Test
     public void testDecodersStopAtTheLimitOfDecodedBytes() throws Exception {
-        long limit = 8 * 1024 * 1024;
+        long limit = 32 * 1024 * 1024;
         LargeValues largeValues = new LargeValues();
         FetchPredecoder<byte[], byte[]> predecoder = new FetchPredecoder<>(CONFIG, largeValues.deserializers, 2);
         try {
             List<CompletedFetch> fetches = new ArrayList<>();
-            for (int i = 0; i < 20; i++) {
+            for (int i = 0; i < 40; i++) {
                 CompletedFetch fetch = newFetch(offset -> new byte[LargeValues.VALUE_BYTES], 1, Compression.lz4().build());
                 fetches.add(fetch);
                 predecoder.submit(fetch);

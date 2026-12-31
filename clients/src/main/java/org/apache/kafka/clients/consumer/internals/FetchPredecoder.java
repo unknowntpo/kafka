@@ -42,7 +42,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class FetchPredecoder<K, V> implements AutoCloseable {
 
     private static final int MAX_QUEUED_DECODES = 256;
-    private static final long DEFAULT_DECODED_LIMIT_BYTES = 8 * 1024 * 1024;
+    private static final long DEFAULT_DECODED_LIMIT_BYTES = 32 * 1024 * 1024;
 
     private final FetchConfig fetchConfig;
     private final Deserializers<K, V> deserializers;
