@@ -112,18 +112,18 @@ final class DroppableData {
         Set<CompletedFetch> toDrop = new LinkedHashSet<>(stale);
         brokers.removeAll(readableBrokers);
         if (!brokers.isEmpty())
-            choosePausedData(limit.bytesToFree(brokers), toDrop);
+            choosePausedData(limit.missingRoom(brokers), toDrop);
         return toDrop;
     }
 
-    private void choosePausedData(Map<Integer, Long> missing, Set<CompletedFetch> toDrop) {
+    private void choosePausedData(UndeliveredLimit.MissingRoom missing, Set<CompletedFetch> toDrop) {
         List<FetchedResponse> candidates = new ArrayList<>();
         Set<FetchedResponse> droppedBefore = new HashSet<>();
         byResponse.forEach((response, fetches) -> {
             if (fetches.size() != response.partsLeft())
                 return;
             if (stale.containsAll(fetches)) {
-                missing.computeIfPresent(response.node, (node, bytes) -> bytes - response.bytes);
+                missing.freed(response);
             } else if (!readableBrokers.contains(response.node) && fetches.stream().allMatch(this::isStaleOrPaused)) {
                 candidates.add(response);
                 if (fetches.stream().anyMatch(fetch -> !isStale(fetch) && droppedPartitions.contains(fetch.partition)))
@@ -133,10 +133,21 @@ final class DroppableData {
         candidates.sort(Comparator.comparing((FetchedResponse response) -> droppedBefore.contains(response))
                 .thenComparingLong(response -> droppedBefore.contains(response) ? -response.sequence : response.sequence));
 
+        // Room in the quota of a broker is also room in the total, so it comes first.
+        Set<FetchedResponse> chosen = new HashSet<>();
         for (FetchedResponse response : candidates) {
-            if (missing.getOrDefault(response.node, 0L) <= 0)
-                continue;
-            missing.merge(response.node, -response.bytes, Long::sum);
+            if (missing.inQuotaOf(response.node)) {
+                missing.freed(response);
+                chosen.add(response);
+            }
+        }
+        for (FetchedResponse response : candidates) {
+            if (!chosen.contains(response) && missing.inTotalBecauseOf(response.node)) {
+                missing.freed(response);
+                chosen.add(response);
+            }
+        }
+        for (FetchedResponse response : chosen) {
             for (CompletedFetch fetch : byResponse.get(response)) {
                 toDrop.add(fetch);
                 if (!isStale(fetch))

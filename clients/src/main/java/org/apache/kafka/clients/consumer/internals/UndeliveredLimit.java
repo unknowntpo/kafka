@@ -164,37 +164,48 @@ final class UndeliveredLimit {
         stats.addCharged(bytes);
     }
 
-    /**
-     * Returns what must be freed before these brokers get a fetch, by the broker whose data is in the way. It is the
-     * broker itself, or the brokers that use more than their quota since the number of brokers has grown. Data that is
-     * being dropped already counts as free.
-     */
-    synchronized Map<Integer, Long> bytesToFree(Set<Integer> brokers) {
-        Map<Integer, Long> bytes = new HashMap<>();
-        long dropping = 0;
-        for (NodeQuota use : stats.nodeQuotas.values())
-            dropping += use.droppingBytes;
-        long missingOfTotal = 0;
-        for (int node : brokers) {
-            NodeQuota use = use(node);
-            long missing = bytesPerFetch - freeOfQuota(use) - use.droppingBytes;
-            if (missing > 0)
-                bytes.put(node, missing);
-            missingOfTotal += bytesPerFetch;
-        }
-        missingOfTotal -= fetchedBytes - totalBytes + dropping;
-        for (long freed : bytes.values())
-            missingOfTotal -= freed;
+    /** Returns what must be freed before these brokers get a fetch. Data that is being dropped already counts as free. */
+    synchronized MissingRoom missingRoom(Set<Integer> brokers) {
+        MissingRoom missing = new MissingRoom();
+        long free = fetchedBytes - totalBytes;
         for (Map.Entry<Integer, NodeQuota> entry : stats.nodeQuotas.entrySet()) {
             NodeQuota use = entry.getValue();
-            long overQuota = use.usedBytes - use.droppingBytes - use.quotaBytes - bytes.getOrDefault(entry.getKey(), 0L);
-            long toFree = Math.min(overQuota, missingOfTotal);
-            if (toFree > 0) {
-                bytes.merge(entry.getKey(), toFree, Long::sum);
-                missingOfTotal -= toFree;
-            }
+            free += use.droppingBytes;
+            missing.overQuota.put(entry.getKey(), use.usedBytes - use.droppingBytes - use.quotaBytes);
         }
-        return bytes;
+        for (int node : brokers) {
+            NodeQuota use = use(node);
+            missing.ofQuota.put(node, bytesPerFetch - freeOfQuota(use) - use.droppingBytes);
+        }
+        missing.ofTotal = (long) bytesPerFetch * brokers.size() - free;
+        return missing;
+    }
+
+    /**
+     * The room that brokers need for their next fetch. A broker needs room in its own quota, and all of them together need
+     * room in the total. Room in the total can come from every broker that uses more than its quota, which happens when
+     * the number of brokers has grown. It only goes down when data is chosen, because not all data can be dropped.
+     */
+    static final class MissingRoom {
+        private final Map<Integer, Long> ofQuota = new HashMap<>();
+        private final Map<Integer, Long> overQuota = new HashMap<>();
+        private long ofTotal;
+
+        /** Whether data of this broker must be freed for a fetch to the same broker. */
+        boolean inQuotaOf(int node) {
+            return ofQuota.getOrDefault(node, 0L) > 0;
+        }
+
+        /** Whether data of this broker is in the way of a fetch to another broker. */
+        boolean inTotalBecauseOf(int node) {
+            return ofTotal > 0 && overQuota.getOrDefault(node, 0L) > 0;
+        }
+
+        void freed(FetchedResponse response) {
+            ofQuota.computeIfPresent(response.node, (node, bytes) -> bytes - response.bytes);
+            overQuota.computeIfPresent(response.node, (node, bytes) -> bytes - response.bytes);
+            ofTotal -= response.bytes;
+        }
     }
 
     /** Called when all parts of the response are being dropped. A decoder thread may keep it for a moment. */
