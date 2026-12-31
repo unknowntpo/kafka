@@ -619,6 +619,7 @@ public class AsyncKafkaConsumer<K, V> implements ConsumerDelegate<K, V> {
                        String clientId,
                        Deserializers<K, V> deserializers,
                        FetchBuffer fetchBuffer,
+                       FetchPredecoder<K, V> fetchPredecoder,
                        FetchCollector<K, V> fetchCollector,
                        FetchMetricsManager fetchMetricsManager,
                        RebalanceCallbackMetricsManager rebalanceCallbackMetricsManager,
@@ -641,7 +642,7 @@ public class AsyncKafkaConsumer<K, V> implements ConsumerDelegate<K, V> {
         this.subscriptions = subscriptions;
         this.clientId = clientId;
         this.fetchBuffer = fetchBuffer;
-        this.fetchPredecoder = null;
+        this.fetchPredecoder = fetchPredecoder;
         this.fetchCollector = fetchCollector;
         this.fetchMetricsManager = fetchMetricsManager;
         this.rebalanceCallbackMetricsManager = rebalanceCallbackMetricsManager;

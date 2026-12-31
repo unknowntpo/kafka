@@ -269,6 +269,7 @@ public class AsyncKafkaConsumerTest {
             "client-id",
             new Deserializers<>(new StringDeserializer(), new StringDeserializer(), metrics),
             fetchBuffer,
+            null,
             fetchCollector,
             mock(FetchMetricsManager.class),
             mock(RebalanceCallbackMetricsManager.class),

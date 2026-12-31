@@ -16,14 +16,23 @@
  */
 package org.apache.kafka.clients.consumer.internals;
 
+import org.apache.kafka.clients.consumer.CloseOptions;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.clients.consumer.internals.events.ApplicationEventHandler;
+import org.apache.kafka.clients.consumer.internals.events.AsyncPollEvent;
+import org.apache.kafka.clients.consumer.internals.events.CompletableEventReaper;
+import org.apache.kafka.clients.consumer.internals.metrics.RebalanceCallbackMetricsManager;
 import org.apache.kafka.common.IsolationLevel;
 import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.compress.Compression;
+import org.apache.kafka.common.errors.InterruptException;
 import org.apache.kafka.common.errors.RecordDeserializationException;
+import org.apache.kafka.common.errors.WakeupException;
 import org.apache.kafka.common.message.FetchResponseData;
+import org.apache.kafka.common.metrics.Metrics;
 import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.common.record.internal.MemoryRecords;
 import org.apache.kafka.common.record.internal.MemoryRecordsBuilder;
@@ -31,6 +40,7 @@ import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.Deserializer;
 import org.apache.kafka.common.serialization.IntegerDeserializer;
 import org.apache.kafka.common.utils.MockTime;
+import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.common.utils.internals.BufferSupplier;
 import org.apache.kafka.common.utils.internals.LogContext;
 import org.apache.kafka.test.TestUtils;
@@ -40,14 +50,20 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
 import java.nio.ByteBuffer;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntFunction;
 import java.util.stream.Collectors;
@@ -55,14 +71,20 @@ import java.util.stream.Collectors;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isA;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * Tests of decoding a fetch on a decoder thread. A test that needs a decode to be in flight passes a
@@ -74,6 +96,10 @@ public class FetchPredecoderTest {
     private static final int SIZE = 512 * 1024;
     private static final int RECORDS_PER_BATCH = 5;
     private static final long WAIT_MS = 30_000;
+    // The time a call of the application thread may take. It is shorter than LONG_POLL.
+    private static final long WAIT_FOR_CALL_MS = 10_000;
+    private static final Duration LONG_POLL = Duration.ofSeconds(60);
+    private static final List<Long> ALL_OFFSETS = List.of(0L, 1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L);
     private static final FetchConfig CONFIG = new FetchConfig(
             ConsumerConfig.DEFAULT_FETCH_MIN_BYTES,
             ConsumerConfig.DEFAULT_FETCH_MAX_BYTES,
@@ -465,6 +491,108 @@ public class FetchPredecoderTest {
         }
     }
 
+    /** A decode takes longer than the poll. The poll still ends on time, and no record is lost. */
+    @Test
+    public void testPollEndsOnTimeWhileADecodeIsRunning() throws Exception {
+        try (RunningDecode runningDecode = new RunningDecode(); PollingConsumer consumer = new PollingConsumer(runningDecode)) {
+            assertEquals(List.of(), offsets(consumer.poll(Duration.ofMillis(50)).get(WAIT_FOR_CALL_MS, TimeUnit.MILLISECONDS)));
+            assertEquals(List.of(), offsets(consumer.poll(Duration.ZERO).get(WAIT_FOR_CALL_MS, TimeUnit.MILLISECONDS)));
+
+            runningDecode.unblock();
+            assertEquals(ALL_OFFSETS, offsets(consumer.poll(LONG_POLL).get(WAIT_FOR_CALL_MS, TimeUnit.MILLISECONDS)));
+        }
+    }
+
+    /** The end of a decode ends the wait of the poll, long before the poll times out. */
+    @Test
+    public void testPollReturnsTheRecordsWhenTheRunningDecodeIsDone() throws Exception {
+        try (RunningDecode runningDecode = new RunningDecode(); PollingConsumer consumer = new PollingConsumer(runningDecode)) {
+            FutureTask<ConsumerRecords<byte[], byte[]>> poll = consumer.poll(LONG_POLL);
+            consumer.awaitWaitingPoll();
+
+            runningDecode.unblock();
+            assertEquals(ALL_OFFSETS, offsets(poll.get(WAIT_FOR_CALL_MS, TimeUnit.MILLISECONDS)));
+        }
+    }
+
+    @Test
+    public void testWakeupEndsAPollThatWaitsForARunningDecode() throws Exception {
+        try (RunningDecode runningDecode = new RunningDecode(); PollingConsumer consumer = new PollingConsumer(runningDecode)) {
+            FutureTask<ConsumerRecords<byte[], byte[]>> poll = consumer.poll(LONG_POLL);
+            consumer.awaitWaitingPoll();
+
+            consumer.consumer.wakeup();
+            assertInstanceOf(WakeupException.class, failureOf(poll));
+
+            runningDecode.unblock();
+            assertEquals(ALL_OFFSETS, offsets(consumer.poll(LONG_POLL).get(WAIT_FOR_CALL_MS, TimeUnit.MILLISECONDS)));
+        }
+    }
+
+    @Test
+    public void testInterruptEndsAPollThatWaitsForARunningDecode() throws Exception {
+        try (RunningDecode runningDecode = new RunningDecode(); PollingConsumer consumer = new PollingConsumer(runningDecode)) {
+            FutureTask<ConsumerRecords<byte[], byte[]>> poll = consumer.poll(LONG_POLL);
+            consumer.awaitWaitingPoll();
+
+            consumer.application.interrupt();
+            assertInstanceOf(InterruptException.class, failureOf(poll));
+
+            runningDecode.unblock();
+            assertEquals(ALL_OFFSETS, offsets(consumer.poll(LONG_POLL).get(WAIT_FOR_CALL_MS, TimeUnit.MILLISECONDS)));
+        }
+    }
+
+    /**
+     * close() does not wait until a running decode is done. The decoder may still read the response, so the array of
+     * the response is released only when the decoder has stopped. A queued decode never starts.
+     */
+    @Test
+    public void testCloseDoesNotWaitForTheEndOfARunningDecode() throws Exception {
+        try (RunningDecode runningDecode = new RunningDecode(); PollingConsumer consumer = new PollingConsumer(runningDecode)) {
+            runningDecode.buffer.add(newFetch(i -> "queued".getBytes(), 1, Compression.NONE));
+
+            consumer.startClose().get(WAIT_FOR_CALL_MS, TimeUnit.MILLISECONDS);
+
+            // only the creator of the lease has released it
+            verify(runningDecode.lease, times(1)).release();
+            assertTrue(pool.handedOut(runningDecode.response.array()));
+
+            runningDecode.unblock();
+            // the second call is the one of the fetch that was decoded
+            verify(runningDecode.lease, timeout(WAIT_MS).times(2)).release();
+            assertFalse(pool.handedOut(runningDecode.response.array()));
+            assertFalse(runningDecode.values.decoded.contains("queued"));
+        }
+    }
+
+    /** Closing the decoder stops a running decode at the next record. The application thread can decode the rest. */
+    @Test
+    public void testStoppedDecodeIsContinuedByTheApplicationThread() throws Exception {
+        try (RunningDecode runningDecode = new RunningDecode()) {
+            Thread closer = start(runningDecode.predecoder::close);
+            TestUtils.waitForCondition(() -> closer.getState() == Thread.State.TIMED_WAITING, WAIT_MS,
+                    "close() should wait for the decoder thread");
+            runningDecode.unblock();
+            join(closer);
+            int decodedByDecoder = runningDecode.values.calls.get();
+            assertTrue(decodedByDecoder < ALL_OFFSETS.size(), decodedByDecoder + " records were decoded");
+
+            List<Long> offsets = new ArrayList<>();
+            while (!runningDecode.fetch.isExhausted())
+                offsets.addAll(offsets(runningDecode.fetch.fetchRecords(CONFIG, runningDecode.deserializers, 100)));
+            assertEquals(ALL_OFFSETS, offsets);
+        }
+    }
+
+    private static List<Long> offsets(ConsumerRecords<?, ?> records) {
+        return records.records(TP).stream().map(ConsumerRecord::offset).collect(Collectors.toList());
+    }
+
+    private static Throwable failureOf(FutureTask<?> call) {
+        return assertThrows(ExecutionException.class, () -> call.get(WAIT_FOR_CALL_MS, TimeUnit.MILLISECONDS)).getCause();
+    }
+
     private static ConsumerSubscriptionState assignedAtOffsetZero() {
         ConsumerSubscriptionState subscriptions = new ConsumerSubscriptionState(new LogContext(), AutoOffsetResetStrategy.NONE);
         subscriptions.assignFromUser(Set.of(TP));
@@ -669,10 +797,106 @@ public class FetchPredecoderTest {
         }
     }
 
+    /** A buffered fetch that a decoder thread is decoding. The decoder is stuck at offset 3 until {@link #unblock()}. */
+    private final class RunningDecode implements AutoCloseable {
+        final BlockingDeserializer values = new BlockingDeserializer();
+        final Deserializers<byte[], byte[]> deserializers = new Deserializers<>(new ByteArrayDeserializer(), values, null);
+        final FetchPredecoder<byte[], byte[]> predecoder = new FetchPredecoder<>(CONFIG, deserializers, 1);
+        final FetchBuffer buffer = new FetchBuffer(new LogContext());
+        final ByteBuffer response = pool.tryAllocate(SIZE);
+        final ReceiveBufferPool.Lease lease = spy(new ReceiveBufferPool.Lease(pool));
+        final CompletedFetch fetch;
+
+        RunningDecode() throws InterruptedException {
+            writeBatches(response, Compression.NONE, 2, i -> (i == 3 ? BlockingDeserializer.BLOCK : "value-" + i).getBytes());
+            fetch = newFetch(response, mock(FetchMetricsAggregator.class), lease);
+            buffer.setAddListener(predecoder::submit);
+            buffer.add(fetch);
+            assertTrue(values.blocked.await(WAIT_MS, TimeUnit.MILLISECONDS));
+        }
+
+        void unblock() {
+            values.proceed.countDown();
+        }
+
+        @Override
+        public void close() {
+            unblock();
+            predecoder.close();
+            deserializers.close();
+        }
+    }
+
+    /** A consumer that reads the buffer of a {@link RunningDecode}. Its calls run on an application thread. */
+    private static final class PollingConsumer implements AutoCloseable {
+        final AsyncKafkaConsumer<byte[], byte[]> consumer;
+        Thread application;
+        private boolean closed;
+
+        PollingConsumer(RunningDecode decode) {
+            ConsumerSubscriptionState subscriptions = assignedAtOffsetZero();
+            ConsumerMetadata metadata = mock(ConsumerMetadata.class);
+            Metrics metrics = new Metrics();
+            consumer = new AsyncKafkaConsumer<>(new LogContext(), "client", decode.deserializers, decode.buffer,
+                    decode.predecoder, collector(subscriptions, decode.deserializers), mock(FetchMetricsManager.class),
+                    mock(RebalanceCallbackMetricsManager.class), new ConsumerInterceptors<>(List.of(), metrics), Time.SYSTEM,
+                    networkThread(decode.buffer), new LinkedBlockingQueue<>(), mock(CompletableEventReaper.class),
+                    mock(ConsumerRebalanceListenerInvoker.class), metrics, subscriptions, metadata, 100L, 30_000, 1_000,
+                    null, false, new PositionsValidator(new LogContext(), Time.SYSTEM, subscriptions, metadata));
+        }
+
+        /** Completes each poll event at once. At close it drops the buffered fetches, as the network thread does. */
+        private static ApplicationEventHandler networkThread(FetchBuffer buffer) {
+            ApplicationEventHandler networkThread = mock(ApplicationEventHandler.class);
+            when(networkThread.maximumTimeToWait()).thenReturn(LONG_POLL.toMillis());
+            doAnswer(invocation -> {
+                AsyncPollEvent event = invocation.getArgument(0);
+                event.markValidatePositionsComplete();
+                event.completeSuccessfully();
+                return null;
+            }).when(networkThread).add(isA(AsyncPollEvent.class));
+            doAnswer(invocation -> {
+                buffer.close();
+                return null;
+            }).when(networkThread).close(any());
+            return networkThread;
+        }
+
+        FutureTask<ConsumerRecords<byte[], byte[]>> poll(Duration timeout) {
+            return call(() -> consumer.poll(timeout));
+        }
+
+        FutureTask<Void> startClose() {
+            closed = true;
+            return call(() -> {
+                consumer.close(CloseOptions.timeout(LONG_POLL));
+                return null;
+            });
+        }
+
+        private <T> FutureTask<T> call(Callable<T> callable) {
+            FutureTask<T> call = new FutureTask<>(callable);
+            application = start(call);
+            return call;
+        }
+
+        void awaitWaitingPoll() throws InterruptedException {
+            TestUtils.waitForCondition(() -> application.getState() == Thread.State.TIMED_WAITING, WAIT_MS,
+                    "poll() should wait for the running decode");
+        }
+
+        @Override
+        public void close() {
+            if (!closed)
+                consumer.close(CloseOptions.timeout(Duration.ZERO));
+        }
+    }
+
     /** Keeps the values it decoded. It waits for {@link #proceed} before it returns the value {@link #BLOCK}. */
     private static final class BlockingDeserializer implements Deserializer<byte[]> {
         static final String BLOCK = "block";
         final Set<String> decoded = ConcurrentHashMap.newKeySet();
+        final AtomicInteger calls = new AtomicInteger();
         final CountDownLatch blocked = new CountDownLatch(1);
         final CountDownLatch proceed = new CountDownLatch(1);
 
@@ -681,14 +905,25 @@ public class FetchPredecoderTest {
             String value = new String(data);
             if (value.equals(BLOCK)) {
                 blocked.countDown();
-                try {
-                    assertTrue(proceed.await(WAIT_MS, TimeUnit.MILLISECONDS));
-                } catch (InterruptedException e) {
-                    throw new IllegalStateException(e);
-                }
+                awaitUninterruptibly(proceed);
             }
             decoded.add(value);
+            calls.incrementAndGet();
             return data;
+        }
+
+        /** An interrupt does not end the wait, as it does not end the decompression of a batch. */
+        private static void awaitUninterruptibly(CountDownLatch latch) {
+            boolean interrupted = false;
+            while (latch.getCount() > 0) {
+                try {
+                    latch.await();
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted)
+                Thread.currentThread().interrupt();
         }
     }
 
