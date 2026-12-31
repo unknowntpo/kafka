@@ -133,6 +133,16 @@ final class DroppableData {
         candidates.sort(Comparator.comparing((FetchedResponse response) -> droppedBefore.contains(response))
                 .thenComparingLong(response -> droppedBefore.contains(response) ? -response.sequence : response.sequence));
 
+        for (FetchedResponse response : chooseResponses(candidates, missing)) {
+            for (CompletedFetch fetch : byResponse.get(response)) {
+                toDrop.add(fetch);
+                if (!isStale(fetch))
+                    addLaterData(fetch, toDrop);
+            }
+        }
+    }
+
+    private static Set<FetchedResponse> chooseResponses(List<FetchedResponse> candidates, UndeliveredLimit.MissingRoom missing) {
         // Room in the quota of a broker is also room in the total, so it comes first.
         Set<FetchedResponse> chosen = new HashSet<>();
         for (FetchedResponse response : candidates) {
@@ -147,13 +157,7 @@ final class DroppableData {
                 chosen.add(response);
             }
         }
-        for (FetchedResponse response : chosen) {
-            for (CompletedFetch fetch : byResponse.get(response)) {
-                toDrop.add(fetch);
-                if (!isStale(fetch))
-                    addLaterData(fetch, toDrop);
-            }
-        }
+        return chosen;
     }
 
     private boolean isStaleOrPaused(CompletedFetch fetch) {
