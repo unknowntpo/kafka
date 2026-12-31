@@ -16,20 +16,24 @@
  */
 package org.apache.kafka.clients.consumer.internals;
 
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Counts for measurements of one {@link FetchBuffer}. They change nothing in how data is fetched or decoded, and they
  * are not metrics of the consumer. A benchmark reads the fields by reflection. All counts start with the consumer and
- * only grow, except {@link #undeliveredBytes} and {@link #undeliveredPeakBytes}.
+ * only grow, except {@link #undeliveredBytes}, {@link #undeliveredPeakBytes} and {@link #nodeQuotas}.
  *
  * <p>Decoded bytes are counted as in {@link DecodedBytesLimit}: the size of the records in the uncompressed batch.
  */
 final class FetchBufferStats {
 
-    /** How many fetches did not get into the queue of the decoder threads because it was full. */
-    final AtomicLong queueFullCount = new AtomicLong();
+    /** How many fetches were sent although the quota of the broker had no room, see {@link UndeliveredLimit}. */
+    final AtomicLong fetchesBeyondLimitCount = new AtomicLong();
+    /** How much of its quota each broker uses, by the ID of the broker. */
+    final Map<Integer, NodeQuota> nodeQuotas = new ConcurrentHashMap<>();
     /** How many decodes a decoder thread ended early because the next record did not fit into the limit. */
     final AtomicLong decodedLimitCount = new AtomicLong();
     /** The bytes of the records that the application thread decoded. */
@@ -60,6 +64,30 @@ final class FetchBufferStats {
         // what is there now also counts for the next period
         undeliveredPeakBytes.accumulateAndGet(undeliveredBytes.get(), Math::max);
         return peak;
+    }
+
+    /** Called on the network thread each time it looks for fetches to send. */
+    void recordNodeQuotas(Map<Integer, Long> usedBytes, long quotaBytes) {
+        usedBytes.forEach((node, used) -> nodeQuotas.computeIfAbsent(node, n -> new NodeQuota()).record(used, quotaBytes));
+        nodeQuotas.forEach((node, quota) -> {
+            if (!usedBytes.containsKey(node))
+                quota.record(0, 0);
+        });
+    }
+
+    /** The fetched bytes of one broker that waited when the network thread last looked for fetches to send. */
+    static final class NodeQuota {
+        volatile long quotaBytes;
+        volatile long usedBytes;
+        /** The highest value of {@link #usedBytes} since the start. Only the network thread writes it. */
+        volatile long peakBytes;
+
+        private void record(long used, long quota) {
+            quotaBytes = quota;
+            usedBytes = used;
+            if (used > peakBytes)
+                peakBytes = used;
+        }
     }
 
     /** The compressed bytes of one fetch. They are added once and removed once, whatever thread drains the fetch. */

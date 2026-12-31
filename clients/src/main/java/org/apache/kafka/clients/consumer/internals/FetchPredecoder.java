@@ -41,9 +41,6 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 final class FetchPredecoder<K, V> implements AutoCloseable {
 
-    private static final int MAX_QUEUED_DECODES = 256;
-    private static final long DEFAULT_DECODED_LIMIT_BYTES = 32 * 1024 * 1024;
-
     private final FetchConfig fetchConfig;
     private final Deserializers<K, V> deserializers;
     // The decompression buffers of all decoder threads. BufferSupplier.create() is not thread-safe.
@@ -51,21 +48,18 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
     private final ThreadPoolExecutor executor;
     private final DecodedBytesLimit decodedBytesLimit;
 
-    FetchPredecoder(FetchConfig fetchConfig, Deserializers<K, V> deserializers, int threads, FetchBufferStats stats) {
+    FetchPredecoder(FetchConfig fetchConfig, Deserializers<K, V> deserializers, int threads,
+                    DecodedBytesLimit decodedBytesLimit) {
         this.fetchConfig = fetchConfig;
         this.deserializers = deserializers;
-        // Measurement switch: the most decoded bytes that wait for poll(). With 0 there is no limit.
-        this.decodedBytesLimit = new DecodedBytesLimit(Long.getLong("c3x.decodedLimitBytes", DEFAULT_DECODED_LIMIT_BYTES));
+        this.decodedBytesLimit = decodedBytesLimit;
         AtomicInteger id = new AtomicInteger();
         this.executor = new ThreadPoolExecutor(threads, threads, 1, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(MAX_QUEUED_DECODES), r -> {
+                new LinkedBlockingQueue<>(256), r -> {
             Thread t = new Thread(r, "consumer-fetch-decoder-" + id.getAndIncrement());
             t.setDaemon(true);
             return t;
-        }, (decode, pool) -> {
-            if (!pool.isShutdown())
-                stats.queueFullCount.incrementAndGet();
-        });
+        }, new ThreadPoolExecutor.DiscardPolicy());
         this.executor.allowCoreThreadTimeOut(true);
     }
 
@@ -74,7 +68,7 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
      *         may keep state, in which case the application thread decodes the records
      */
     static <K, V> FetchPredecoder<K, V> maybeCreate(FetchConfig fetchConfig, Deserializers<K, V> deserializers,
-                                                    FetchBufferStats stats) {
+                                                    DecodedBytesLimit decodedBytesLimit) {
         if (!deserializers.simple())
             return null;
         // Measurement switch: the number of decoder threads. With 0 the application thread decodes the records.
@@ -82,13 +76,13 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
                 Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2)));
         if (threads <= 0)
             return null;
-        return new FetchPredecoder<>(fetchConfig, deserializers, threads, stats);
+        return new FetchPredecoder<>(fetchConfig, deserializers, threads, decodedBytesLimit);
     }
 
     /**
-     * Queues the fetch for decoding. Called on the network thread. If the queue is full, or after {@link #close()},
-     * the fetch is not queued, and the application thread decodes it itself. The fetch leaves the queue when another
-     * thread takes or drops it.
+     * Queues the fetch for decoding. Called on the network thread. After {@link #close()} the fetch is not queued, and
+     * the application thread decodes it itself. The fetch leaves the queue when another thread takes or drops it, so
+     * the queue holds only fetches that are in the {@link FetchBuffer}, and the limit of that data bounds it too.
      */
     void submit(CompletedFetch completedFetch) {
         Runnable decode = () -> decode(completedFetch);

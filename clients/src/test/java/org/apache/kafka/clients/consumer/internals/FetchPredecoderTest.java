@@ -301,7 +301,7 @@ public class FetchPredecoderTest {
     public void testSubmitDecodesOnDecoderThreadUntilClosed() throws Exception {
         ThreadRecordingDeserializer values = new ThreadRecordingDeserializer(2 * RECORDS_PER_BATCH);
         try (Deserializers<byte[], byte[]> deserializers = new Deserializers<>(new ByteArrayDeserializer(), values, null)) {
-            FetchPredecoder<byte[], byte[]> predecoder = new FetchPredecoder<>(CONFIG, deserializers, 1, new FetchBufferStats());
+            FetchPredecoder<byte[], byte[]> predecoder = new FetchPredecoder<>(CONFIG, deserializers, 1, new DecodedBytesLimit(32 * 1024 * 1024));
             CompletedFetch before = newFetch(i -> ("value-" + i).getBytes(), 2, Compression.lz4().build());
             predecoder.submit(before);
             // all values are deserialized before the application thread asks for them
@@ -325,7 +325,7 @@ public class FetchPredecoderTest {
     public void testDecoderThreadsDecodeBufferedFetches() throws Exception {
         ThreadRecordingDeserializer values = new ThreadRecordingDeserializer(3 * RECORDS_PER_BATCH);
         try (Deserializers<byte[], byte[]> deserializers = new Deserializers<>(new ByteArrayDeserializer(), values, null)) {
-            FetchPredecoder<byte[], byte[]> predecoder = new FetchPredecoder<>(CONFIG, deserializers, 2, new FetchBufferStats());
+            FetchPredecoder<byte[], byte[]> predecoder = new FetchPredecoder<>(CONFIG, deserializers, 2, new DecodedBytesLimit(32 * 1024 * 1024));
             try {
                 FetchBuffer buffer = new FetchBuffer(new LogContext());
                 List<CompletedFetch> submitted = new ArrayList<>();
@@ -467,31 +467,26 @@ public class FetchPredecoderTest {
         }
     }
 
-    /** When the queue is full, the fetches that did not fit are decoded by the application thread. */
+    /**
+     * A stalled decoder and a response with many small partitions: every fetch waits in the queue, and it leaves the
+     * queue when the application thread takes it. So the queue never holds more than the buffer does.
+     */
     @Test
-    public void testFullQueueLeavesFetchesToTheApplicationThread() throws Exception {
-        BlockedDecoder blockedDecoder = new BlockedDecoder();
-        try {
-            ByteBuffer records = ByteBuffer.allocate(1024);
-            writeBatches(records, Compression.NONE, 1, i -> "live".getBytes());
-            FetchMetricsAggregator metrics = mock(FetchMetricsAggregator.class);
-            List<CompletedFetch> fetches = new ArrayList<>();
-            assertEquals(0, blockedDecoder.stats.queueFullCount.get());
-            for (int i = 0; i < 2000; i++) {
-                CompletedFetch fetch = newFetch(records, metrics, null);
-                fetches.add(fetch);
-                blockedDecoder.predecoder.submit(fetch);
-            }
+    public void testQueueHoldsAllBufferedFetchesAndNoOthers() throws Exception {
+        BlockedDecoder stalledDecoder = new BlockedDecoder();
+        try (FetchBuffer buffer = new FetchBuffer(new LogContext())) {
+            buffer.setAddListener(stalledDecoder.predecoder::submit);
+            ManySmallPartitions partitions = new ManySmallPartitions(2000);
+            partitions.fetches.forEach(buffer::add);
+            assertEquals(2000, stalledDecoder.predecoder.queuedDecodes());
 
-            assertTrue(blockedDecoder.predecoder.queuedDecodes() < 1000,
-                    blockedDecoder.predecoder.queuedDecodes() + " decodes are queued");
-            assertEquals(2000 - blockedDecoder.predecoder.queuedDecodes(), blockedDecoder.stats.queueFullCount.get());
-
-            for (CompletedFetch fetch : fetches)
+            for (int left = 1999; left >= 0; left--) {
                 assertEquals(List.of(0L, 1L, 2L, 3L, 4L),
-                        offsets(fetch.fetchRecords(CONFIG, blockedDecoder.deserializers, 100)));
+                        offsets(buffer.poll().fetchRecords(CONFIG, stalledDecoder.deserializers, 100)));
+                assertEquals(left, stalledDecoder.predecoder.queuedDecodes());
+            }
         } finally {
-            blockedDecoder.close();
+            stalledDecoder.close();
         }
     }
 
@@ -657,7 +652,7 @@ public class FetchPredecoderTest {
     public void testDecodersStopAtTheLimitOfDecodedBytes() throws Exception {
         long limit = 32 * 1024 * 1024;
         LargeValues largeValues = new LargeValues();
-        FetchPredecoder<byte[], byte[]> predecoder = new FetchPredecoder<>(CONFIG, largeValues.deserializers, 2, new FetchBufferStats());
+        FetchPredecoder<byte[], byte[]> predecoder = new FetchPredecoder<>(CONFIG, largeValues.deserializers, 2, new DecodedBytesLimit(32 * 1024 * 1024));
         try {
             List<CompletedFetch> fetches = new ArrayList<>();
             for (int i = 0; i < 40; i++) {
@@ -994,12 +989,24 @@ public class FetchPredecoderTest {
         }
     }
 
+    /** The fetches of a response that has a little data of each of many partitions. */
+    private final class ManySmallPartitions {
+        final List<CompletedFetch> fetches = new ArrayList<>();
+
+        ManySmallPartitions(int partitions) {
+            ByteBuffer records = ByteBuffer.allocate(1024);
+            writeBatches(records, Compression.NONE, 1, i -> "live".getBytes());
+            FetchMetricsAggregator metrics = mock(FetchMetricsAggregator.class);
+            for (int i = 0; i < partitions; i++)
+                fetches.add(newFetch(new TopicPartition("topic", i), records, metrics, null, BufferSupplier.create()));
+        }
+    }
+
     /** A {@link FetchPredecoder} whose only thread is busy with another fetch until {@link #unblock()}. */
     private final class BlockedDecoder {
-        final FetchBufferStats stats = new FetchBufferStats();
         final BlockingDeserializer values = new BlockingDeserializer();
         final Deserializers<byte[], byte[]> deserializers = new Deserializers<>(new ByteArrayDeserializer(), values, null);
-        final FetchPredecoder<byte[], byte[]> predecoder = new FetchPredecoder<>(CONFIG, deserializers, 1, stats);
+        final FetchPredecoder<byte[], byte[]> predecoder = new FetchPredecoder<>(CONFIG, deserializers, 1, new DecodedBytesLimit(32 * 1024 * 1024));
 
         BlockedDecoder() throws InterruptedException {
             predecoder.submit(newFetch(i -> BlockingDeserializer.BLOCK.getBytes(), 1, Compression.NONE));
@@ -1040,7 +1047,7 @@ public class FetchPredecoderTest {
     private final class RunningDecode implements AutoCloseable {
         final BlockingDeserializer values = new BlockingDeserializer();
         final Deserializers<byte[], byte[]> deserializers = new Deserializers<>(new ByteArrayDeserializer(), values, null);
-        final FetchPredecoder<byte[], byte[]> predecoder = new FetchPredecoder<>(CONFIG, deserializers, 1, new FetchBufferStats());
+        final FetchPredecoder<byte[], byte[]> predecoder = new FetchPredecoder<>(CONFIG, deserializers, 1, new DecodedBytesLimit(32 * 1024 * 1024));
         final FetchBuffer buffer = new FetchBuffer(new LogContext());
         final ByteBuffer response = pool.tryAllocate(SIZE);
         final ReceiveBufferPool.Lease lease = spy(new ReceiveBufferPool.Lease(pool));

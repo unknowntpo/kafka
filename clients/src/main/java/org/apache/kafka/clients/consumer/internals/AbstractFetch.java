@@ -50,6 +50,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -78,6 +79,8 @@ public abstract class AbstractFetch implements Closeable {
     protected final Set<Integer> nodesWithPendingFetchRequests;
     // The size of the records in the last fetch response of each node. It is the prefetch limit of that node.
     private final Map<Integer, Long> lastResponseBytes = new HashMap<>();
+    // The most bytes that the request that is about to be created for a node asks for
+    private final Map<Integer, Integer> requestMaxBytes = new HashMap<>();
 
     private final Map<Integer, FetchSessionHandler> sessionHandlers;
 
@@ -229,6 +232,7 @@ public abstract class AbstractFetch implements Closeable {
                         partitionData,
                         metricAggregator,
                         fetchOffset);
+                completedFetch.setNodeId(fetchTarget.id());
                 if (receiveLease != null) {
                     // before the fetch is added to the buffer, where another thread may drain it
                     if (partitionData.records() instanceof MemoryRecords)
@@ -330,10 +334,12 @@ public abstract class AbstractFetch implements Closeable {
         // changelog.
         final short maxVersion = requestData.canUseTopicIds() ? ApiKeys.FETCH.latestVersion() : (short) 12;
 
+        // Null for a request that closes a fetch session
+        final Integer maxBytes = requestMaxBytes.remove(fetchTarget.id());
         final FetchRequest.Builder request = FetchRequest.Builder
                 .forConsumer(maxVersion, fetchConfig.maxWaitMs, fetchConfig.minBytes, requestData.toSend())
                 .isolationLevel(fetchConfig.isolationLevel)
-                .setMaxBytes(fetchConfig.maxBytes)
+                .setMaxBytes(maxBytes != null ? maxBytes : fetchConfig.maxBytes)
                 .metadata(requestData.metadata())
                 .removed(requestData.toForget())
                 .replaced(requestData.toReplace())
@@ -430,11 +436,7 @@ public abstract class AbstractFetch implements Closeable {
         // This is the data that is buffered and not yet consumed, for each partition that has such data
         Map<TopicPartition, FetchBuffer.BufferedState> buffered = fetchBuffer.bufferedStates();
 
-        // With prefetch, a partition that has buffered data is a candidate too. Without it, only the partitions
-        // that have no buffered data are candidates.
-        List<TopicPartition> fetchablePartitions = prefetch()
-                ? subscriptions.fetchablePartitions(tp -> true)
-                : subscriptions.fetchablePartitions(tp -> !buffered.containsKey(tp));
+        List<TopicPartition> fetchablePartitions = subscriptions.fetchablePartitions(tp -> true);
 
         if (fetchablePartitions.isEmpty()) {
             // If no partitions are fetchable at all (for example, no assignment yet, invalid positions, or
@@ -444,16 +446,33 @@ public abstract class AbstractFetch implements Closeable {
             return new FetchRequestPreparationResult(Map.of(), false);
         }
 
-        Set<Integer> blockedNodes = prefetchBlockedNodes(buffered, currentTimeMs);
-
+        Map<TopicPartition, Node> nodes = new LinkedHashMap<>();
+        Map<TopicPartition, Node> nodesOfBuffered = new LinkedHashMap<>();
         for (TopicPartition partition : fetchablePartitions) {
+            maybeNodeForPosition(partition, positionForPartition(partition), currentTimeMs).ifPresent(node ->
+                    {
+                        if (buffered.containsKey(partition))
+                            nodesOfBuffered.put(partition, node);
+                        if (prefetch() || !buffered.containsKey(partition))
+                            nodes.put(partition, node);
+                    });
+        }
+        // With prefetch, a partition that has buffered data is a candidate too. Without it, only the partitions
+        // that have no buffered data are candidates.
+
+        Set<Integer> nodesWithDeliverableData = new HashSet<>();
+        nodesOfBuffered.values().forEach(node -> nodesWithDeliverableData.add(node.id()));
+        Set<Integer> blockedNodes = prefetchBlockedNodes(buffered, nodesOfBuffered);
+        Map<Integer, Long> usedBytes = fetchBuffer.bytesByNode();
+        nodes.values().forEach(node -> usedBytes.putIfAbsent(node.id(), 0L));
+        long quota = fetchBuffer.limit().quotaPerNode(usedBytes.size());
+        fetchBuffer.stats().recordNodeQuotas(usedBytes, quota);
+        requestMaxBytes.clear();
+
+        for (Map.Entry<TopicPartition, Node> entry : nodes.entrySet()) {
+            TopicPartition partition = entry.getKey();
+            Node node = entry.getValue();
             ConsumerSubscriptionState.FetchPosition position = positionForPartition(partition);
-            Optional<Node> nodeOpt = maybeNodeForPosition(partition, position, currentTimeMs);
-
-            if (nodeOpt.isEmpty())
-                continue;
-
-            Node node = nodeOpt.get();
 
             if (isUnavailable(node)) {
                 maybeThrowAuthFailure(node);
@@ -470,6 +489,9 @@ public abstract class AbstractFetch implements Closeable {
                 // entire fetch session being evicted. So a node gets no request while one of its buffered
                 // partitions cannot be prefetched, or while its buffered data is over the prefetch limit.
                 log.trace("Skipping fetch for partition {} because its leader node {} hosts buffered partitions", partition, node);
+            } else if (prefetch() && requestMaxBytes.computeIfAbsent(node.id(), id -> fetchBuffer.limit().maxBytes(quota,
+                    usedBytes.get(id), nodesWithDeliverableData.contains(id), fetchConfig, fetchBuffer.stats())) == 0) {
+                log.trace("Skipping fetch for partition {} because the data of node {} that waits uses its quota", partition, node);
             } else {
                 // if there is a leader and no in-flight requests, issue a new fetch
                 FetchSessionHandler.Builder builder = fetchable.computeIfAbsent(node, k -> {
@@ -501,13 +523,7 @@ public abstract class AbstractFetch implements Closeable {
         // buffered and every partition was skipped (for example, due to reconnect backoff or an in-flight
         // request), the state will only change over time. An immediate wakeup would therefore just busy-loop
         // the caller instead of respecting its normal backoff.
-        boolean hasConsumableBufferedData = false;
-        for (TopicPartition partition : buffered.keySet()) {
-            if (subscriptions.isFetchable(partition)) {
-                hasConsumableBufferedData = true;
-                break;
-            }
-        }
+        boolean hasConsumableBufferedData = buffered.keySet().stream().anyMatch(subscriptions::isFetchable);
         return new FetchRequestPreparationResult(convert(fetchable), fetchable.isEmpty() && hasConsumableBufferedData);
     }
 
@@ -673,31 +689,23 @@ public abstract class AbstractFetch implements Closeable {
      *
      * <p>
      * A node is skipped while one of its buffered partitions cannot be prefetched. It is also skipped while the
-     * buffered data of its partitions is larger than its last fetch response. So the amount of data that waits
-     * for the application follows the size of the responses, and it is about two responses per node.
+     * buffered data of its partitions is larger than its last fetch response. So the data of a node
+     * that waits for the application is about two responses, and new data of a partition does not wait behind more than
+     * that. The memory is limited by {@link UndeliveredLimit}.
      * </p>
      *
      * @param buffered Buffered data for each partition
-     * @param currentTimeMs Current timestamp
+     * @param nodes The node of each buffered partition that is in a fetchable state
      *
      * @return Set of zero or more IDs for nodes that are skipped
      */
-    private Set<Integer> prefetchBlockedNodes(Map<TopicPartition, FetchBuffer.BufferedState> buffered, long currentTimeMs) {
+    private Set<Integer> prefetchBlockedNodes(Map<TopicPartition, FetchBuffer.BufferedState> buffered, Map<TopicPartition, Node> nodes) {
         Set<Integer> ids = new HashSet<>();
         Map<Integer, Long> bufferedBytes = new HashMap<>();
 
-        for (Map.Entry<TopicPartition, FetchBuffer.BufferedState> entry : buffered.entrySet()) {
-            TopicPartition partition = entry.getKey();
-            if (!subscriptions.isFetchable(partition))
-                continue;
-
-            ConsumerSubscriptionState.FetchPosition position = positionForPartition(partition);
-            Optional<Node> nodeOpt = maybeNodeForPosition(partition, position, currentTimeMs);
-            if (nodeOpt.isEmpty())
-                continue;
-
-            int nodeId = nodeOpt.get().id();
-            FetchBuffer.BufferedState state = entry.getValue();
+        for (Map.Entry<TopicPartition, Node> entry : nodes.entrySet()) {
+            int nodeId = entry.getValue().id();
+            FetchBuffer.BufferedState state = buffered.get(entry.getKey());
             if (!prefetch() || !state.eligible)
                 ids.add(nodeId);
             else if (bufferedBytes.merge(nodeId, state.bytes, Long::sum) > lastResponseBytes.getOrDefault(nodeId, 0L))

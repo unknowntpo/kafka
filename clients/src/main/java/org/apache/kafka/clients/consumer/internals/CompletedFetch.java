@@ -112,6 +112,8 @@ public class CompletedFetch {
     private static final int APP = 3;
     private static final int DROPPED = 4;
     private final AtomicInteger owner = new AtomicInteger(IDLE);
+    // The broker that sent this fetch
+    private int nodeId = -1;
     // Where this fetch is counted for measurements. Null until it is in a fetch buffer.
     private volatile FetchBufferStats.BufferedFetch counted;
     // Removes this fetch from the queue of the decoder threads. Null if it was never queued.
@@ -212,6 +214,15 @@ public class CompletedFetch {
 
     Optional<Integer> lastEpoch() {
         return appLastEpoch;
+    }
+
+    /** Called once, before the fetch is shared with other threads. */
+    void setNodeId(int nodeId) {
+        this.nodeId = nodeId;
+    }
+
+    int nodeId() {
+        return nodeId;
     }
 
     /** Counts this fetch until it is drained. Called once, before the fetch is shared with other threads. */
@@ -368,6 +379,10 @@ public class CompletedFetch {
      */
     void setQueuedDecodeCancellation(Runnable cancellation) {
         this.queuedDecodeCancellation = cancellation;
+    }
+
+    boolean isBeingDecoded() {
+        return owner.get() == DECODING;
     }
 
     boolean isWaitingForDecoder() {

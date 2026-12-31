@@ -64,6 +64,7 @@ public class FetchBuffer implements AutoCloseable {
 
     private CompletedFetch nextInLineFetch;
 
+    private final UndeliveredLimit limit;
     private final FetchBufferStats stats = new FetchBufferStats();
 
     // Partitions whose buffered data was found stale by the application thread. No prefetch is sent for them
@@ -121,7 +122,51 @@ public class FetchBuffer implements AutoCloseable {
         prefetchInvalidated.remove(partition);
     }
 
+    /**
+     * Returns the bytes of the buffered fetches that are not used up, by the broker that sent them.
+     */
+    Map<Integer, Long> bytesByNode() {
+        try {
+            lock.lock();
+            final Map<Integer, Long> bytes = new HashMap<>();
+            final CompletedFetch next = nextInLineFetch;
+            if (next != null && !next.isConsumed())
+                bytes.merge(next.nodeId(), (long) next.sizeInBytes, Long::sum);
+            completedFetches.forEach(cf -> {
+                if (cf != next)
+                    bytes.merge(cf.nodeId(), (long) cf.sizeInBytes, Long::sum);
+            });
+            return bytes;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Returns whether the application thread can go on with the buffered data of the given partitions now. It cannot
+     * while a decoder thread works on the next fetch. The end of that decode wakes up the buffer.
+     */
+    boolean hasReadyFetch(Predicate<TopicPartition> isFetchable) {
+        try {
+            lock.lock();
+            if (nextInLineFetch != null && !nextInLineFetch.isConsumed() && isFetchable.test(nextInLineFetch.partition))
+                return true;
+            for (CompletedFetch completedFetch : completedFetches) {
+                if (isFetchable.test(completedFetch.partition))
+                    return !completedFetch.isBeingDecoded();
+            }
+            return false;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public FetchBuffer(final LogContext logContext) {
+        this(logContext, UndeliveredLimit.fromSystemProperty());
+    }
+
+    FetchBuffer(final LogContext logContext, final UndeliveredLimit limit) {
+        this.limit = limit;
         this.log = logContext.logger(FetchBuffer.class);
         this.completedFetches = new ConcurrentLinkedQueue<>();
         this.lock = new ReentrantLock();
@@ -208,6 +253,10 @@ public class FetchBuffer implements AutoCloseable {
         } finally {
             lock.unlock();
         }
+    }
+
+    UndeliveredLimit limit() {
+        return limit;
     }
 
     FetchBufferStats stats() {
