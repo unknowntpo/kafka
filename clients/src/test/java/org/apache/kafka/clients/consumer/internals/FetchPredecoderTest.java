@@ -34,6 +34,7 @@ import org.apache.kafka.common.errors.WakeupException;
 import org.apache.kafka.common.message.FetchResponseData;
 import org.apache.kafka.common.metrics.Metrics;
 import org.apache.kafka.common.record.TimestampType;
+import org.apache.kafka.common.record.internal.CompressionType;
 import org.apache.kafka.common.record.internal.MemoryRecords;
 import org.apache.kafka.common.record.internal.MemoryRecordsBuilder;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
@@ -48,6 +49,7 @@ import org.apache.kafka.test.TestUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
@@ -104,6 +106,7 @@ public class FetchPredecoderTest {
     // The time a call of the application thread may take. It is shorter than LONG_POLL.
     private static final long WAIT_FOR_CALL_MS = 10_000;
     private static final Duration LONG_POLL = Duration.ofSeconds(60);
+    private static final DecodedBytesLimit NO_LIMIT = new DecodedBytesLimit(0);
     private static final List<Long> ALL_OFFSETS = List.of(0L, 1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L);
     private static final FetchConfig CONFIG = new FetchConfig(
             ConsumerConfig.DEFAULT_FETCH_MIN_BYTES,
@@ -137,7 +140,7 @@ public class FetchPredecoderTest {
         CompletedFetch fetch = newFetch(response, mock(FetchMetricsAggregator.class), lease);
         BlockingBufferSupplier supplier = new BlockingBufferSupplier();
 
-        Thread decoder = start(() -> fetch.predecode(CONFIG, bytes, supplier));
+        Thread decoder = start(() -> fetch.predecode(CONFIG, bytes, supplier, NO_LIMIT));
         assertTrue(supplier.entered.await(WAIT_MS, TimeUnit.MILLISECONDS));
         join(start(fetch::drain));
 
@@ -231,7 +234,7 @@ public class FetchPredecoderTest {
         CompletedFetch fetch = newFetch(response, aggregator, new ReceiveBufferPool.Lease(pool));
         BlockingBufferSupplier supplier = new BlockingBufferSupplier();
 
-        Thread decoder = start(() -> fetch.predecode(CONFIG, bytes, supplier));
+        Thread decoder = start(() -> fetch.predecode(CONFIG, bytes, supplier, NO_LIMIT));
         // the decoder has decoded the first batch, offsets 0 to 4
         assertTrue(supplier.entered.await(WAIT_MS, TimeUnit.MILLISECONDS));
 
@@ -357,7 +360,7 @@ public class FetchPredecoderTest {
 
         FailingReleaseBufferSupplier supplier = new FailingReleaseBufferSupplier();
         CompletedFetch fetch = newFetch(values, 2, Compression.lz4().build());
-        join(start(() -> fetch.predecode(CONFIG, bytes, supplier)));
+        join(start(() -> fetch.predecode(CONFIG, bytes, supplier, NO_LIMIT)));
         assertEquals(List.of(0L, 1L), offsets(fetch.fetchRecords(CONFIG, bytes, 2)));
         assertEquals(List.of(2L, 3L), offsets(fetch.fetchRecords(CONFIG, bytes, 2)));
         assertEquals(List.of(4L), offsets(fetch.fetchRecords(CONFIG, bytes, 2)));
@@ -593,13 +596,52 @@ public class FetchPredecoderTest {
         }
     }
 
+    /** A decoder has room for a part of the fetch only. The application thread decodes the rest, and nothing is lost. */
+    @ParameterizedTest
+    @EnumSource(value = CompressionType.class, names = {"NONE", "LZ4"})
+    public void testTheApplicationThreadDecodesTheRecordsThatDoNotFitIntoTheLimit(CompressionType compression) throws Exception {
+        IntFunction<byte[]> values = i -> ("value-" + i).getBytes();
+        DecodedBytesLimit roomForSomeRecords = new DecodedBytesLimit(60);
+        CompletedFetch fetch = newFetch(values, 2, Compression.of(compression).build());
+        join(start(() -> fetch.predecode(CONFIG, bytes, BufferSupplier.create(), roomForSomeRecords)));
+
+        List<ConsumerRecord<byte[], byte[]>> decodedByDecoder = fetch.fetchRecords(CONFIG, bytes, 100);
+        assertTrue(!decodedByDecoder.isEmpty() && decodedByDecoder.size() < RECORDS_PER_BATCH,
+                decodedByDecoder.size() + " records were decoded by the decoder");
+        assertEquals(0, roomForSomeRecords.reserved());
+
+        List<ConsumerRecord<byte[], byte[]>> records = new ArrayList<>(decodedByDecoder);
+        while (!fetch.isExhausted())
+            records.addAll(fetch.fetchRecords(CONFIG, bytes, 3));
+        assertEquals(ALL_OFFSETS, offsets(records));
+        for (int i = 0; i < records.size(); i++)
+            assertArrayEquals(values.apply(i), records.get(i).value());
+    }
+
+    /** Taking a page gives back the room of its records, and dropping the fetch gives back the rest. */
+    @Test
+    public void testTakenAndDroppedRecordsGiveTheirRoomBack() throws Exception {
+        DecodedBytesLimit limit = new DecodedBytesLimit(1024 * 1024);
+        CompletedFetch fetch = newFetch(i -> new byte[1000], 2, Compression.lz4().build());
+        join(start(() -> fetch.predecode(CONFIG, bytes, BufferSupplier.create(), limit)));
+        long allRecords = limit.reserved();
+        assertTrue(allRecords > 10_000, allRecords + " bytes are reserved");
+
+        fetch.fetchRecords(CONFIG, bytes, 4);
+        long sixRecords = limit.reserved();
+        assertTrue(sixRecords > 6_000 && sixRecords < 7_000, sixRecords + " bytes are reserved");
+
+        fetch.drain();
+        assertEquals(0, limit.reserved());
+    }
+
     /** The application keeps the first page of a fetch. The other records can still be collected. */
     @ParameterizedTest
     @ValueSource(ints = {5, 500})
     public void testAPageThatTheApplicationKeepsDoesNotKeepTheOtherRecords(int maxPollRecords) throws Exception {
         FetchConfig config = configWithMaxPollRecords(maxPollRecords);
         CompletedFetch fetch = newFetch(i -> ("value-" + i).getBytes(), 2, Compression.lz4().build());
-        join(start(() -> fetch.predecode(config, bytes, BufferSupplier.create())));
+        join(start(() -> fetch.predecode(config, bytes, BufferSupplier.create(), NO_LIMIT)));
 
         List<ConsumerRecord<byte[], byte[]>> firstPage = fetch.fetchRecords(config, bytes, 5);
         WeakReference<ConsumerRecord<byte[], byte[]>> laterRecord =
@@ -688,7 +730,7 @@ public class FetchPredecoderTest {
     }
 
     private static void predecodeOnOtherThread(CompletedFetch fetch, Deserializers<?, ?> deserializers) throws InterruptedException {
-        join(start(() -> fetch.predecode(CONFIG, deserializers, BufferSupplier.create())));
+        join(start(() -> fetch.predecode(CONFIG, deserializers, BufferSupplier.create(), NO_LIMIT)));
     }
 
     private static Thread start(Runnable runnable) {

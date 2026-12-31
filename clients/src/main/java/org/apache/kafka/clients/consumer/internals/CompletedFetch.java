@@ -44,6 +44,7 @@ import org.slf4j.Logger;
 
 import java.io.Closeable;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -62,13 +63,15 @@ import java.util.concurrent.atomic.AtomicInteger;
  * {@link #fetchRecords(FetchConfig, Deserializers, int)}.
  *
  * <p>The records may be decoded ahead of the application thread by a {@link FetchPredecoder} thread, see
- * {@link #predecode(FetchConfig, Deserializers, BufferSupplier)}. The decode state (the iterators, the current
+ * {@link #predecode(FetchConfig, Deserializers, BufferSupplier, DecodedBytesLimit)}. The decode state (the iterators, the current
  * batch and record, the offsets of the decode, the kept error and the decoded records) is used by one thread at a
  * time, the owner. The owner changes only through {@code owner}, which also makes the writes of the old owner
  * visible to the new one. The application thread reads its own copy of the position ({@code appNextFetchOffset},
  * {@code appLastEpoch} and {@code appExhausted}), so it never reads the decode state while a decoder writes it.
  */
 public class CompletedFetch {
+
+    private static final long RESERVE_STEP_BYTES = 64 * 1024;
 
     final TopicPartition partition;
     final FetchResponseData.PartitionData partitionData;
@@ -113,10 +116,20 @@ public class CompletedFetch {
     private volatile Runnable queuedDecodeCancellation;
     // Called when a running decode is done. Null if nobody waits for it.
     private volatile Runnable decodeDoneListener;
-    // Records decoded by a decoder thread and not yet handed out. Null when there are none.
-    private List<ConsumerRecord<?, ?>> predecoded;
-    // predecodedBytes[i] is the value of bytesRead after the decoder decoded predecoded.get(i)
+    // Records decoded by a decoder thread and not yet handed out, in pages of at most max.poll.records. Each page is
+    // a list of its own, so a page that the application keeps does not keep the others. Null when there are none.
+    private ArrayDeque<List<ConsumerRecord<?, ?>>> predecoded;
+    // The number of records of the first page that were already handed out
+    private int predecodedPagePos;
+    // The number of records that the decoder decoded
+    private int predecodedCount;
+    // predecodedBytes[i] is the value of bytesRead after the decoder decoded its record number i
     private int[] predecodedBytes;
+    // The bytes reserved for the predecoded records that were not handed out yet
+    private long reservedBytes;
+    private DecodedBytesLimit decodedBytesLimit;
+    // True if a decoder stopped inside the current batch and closed its records. They are opened again to go on.
+    private boolean reopenCurrentBatch;
     // The number of predecoded records already handed out. Only the application thread uses it.
     private int predecodedPos;
     // An error that is not a KafkaException, such as an Error, found by a decoder thread. It is a RuntimeException
@@ -262,12 +275,11 @@ public class CompletedFetch {
                 }
             }
             closeDecodeState();
-            if (predecoded != null) {
+            if (predecodedCount > 0) {
                 // Count only the records that were handed out, as if the application thread had decoded them.
                 recordsRead = predecodedPos;
                 bytesRead = predecodedPos == 0 ? 0 : predecodedBytes[predecodedPos - 1];
-                predecoded = null;
-                predecodedBytes = null;
+                dropPredecoded();
             }
             recordAggregatedMetrics(bytesRead, recordsRead);
 
@@ -275,6 +287,22 @@ public class CompletedFetch {
             // for the same topic can remain together (allowing for more efficient serialization).
             if (bytesRead > 0)
                 subscriptions.movePartitionToEnd(partition);
+        }
+    }
+
+    // Called by the owner of the decode state.
+    private void dropPredecoded() {
+        predecoded = null;
+        predecodedBytes = null;
+        predecodedCount = 0;
+        releaseReservedBytes(reservedBytes);
+    }
+
+    // Called by the owner of the decode state.
+    private void releaseReservedBytes(long bytes) {
+        if (bytes > 0) {
+            reservedBytes -= bytes;
+            decodedBytesLimit.release(bytes);
         }
     }
 
@@ -335,33 +363,56 @@ public class CompletedFetch {
      * Decodes all records of this fetch on the calling decoder thread, unless another thread has already started
      * on it. An error is not raised here. It is kept, and the application thread raises it when it reaches that
      * record, as if it had decoded the records itself. The decode stops early when this fetch is drained or the
-     * decoder thread is interrupted. After an interrupt the application thread decodes the remaining records.
+     * decoder thread is interrupted, or when the next record does not fit into the limit of decoded bytes. In the
+     * last two cases the application thread decodes the remaining records.
      *
      * @param bufferSupplier the decompression buffers to use; several decoder threads may use it at once
+     * @param limit the limit that all decoder threads of the consumer share
      */
-    <K, V> void predecode(FetchConfig fetchConfig, Deserializers<K, V> deserializers, BufferSupplier bufferSupplier) {
-        List<ConsumerRecord<K, V>> decoded = new ArrayList<>();
+    <K, V> void predecode(FetchConfig fetchConfig, Deserializers<K, V> deserializers, BufferSupplier bufferSupplier,
+                          DecodedBytesLimit limit) {
+        ArrayDeque<List<ConsumerRecord<?, ?>>> pages = new ArrayDeque<>();
         if (!owner.compareAndSet(IDLE, DECODING))
             return;
         try {
-            decode(fetchConfig, deserializers, bufferSupplier, Integer.MAX_VALUE, true, decoded);
+            decodedBytesLimit = limit;
+            predecoded = pages;
+            decode(fetchConfig, deserializers, bufferSupplier, Integer.MAX_VALUE, true, Collections.emptyList());
+            closeUnfinishedBatch();
         } finally {
-            if (!decoded.isEmpty()) {
-                @SuppressWarnings({"unchecked", "rawtypes"})
-                List<ConsumerRecord<?, ?>> list = (List) decoded;
-                predecoded = list;
-            }
+            if (predecodedCount == 0)
+                predecoded = null;
+            // what was reserved but not used
+            releaseReservedBytes(reservedBytes - bytesRead);
             // hands the decode state to the application thread
             if (owner.compareAndSet(DECODING, DONE)) {
                 Runnable listener = decodeDoneListener;
                 if (listener != null)
                     listener.run();
             } else {
-                predecoded = null;
-                predecodedBytes = null;
+                dropPredecoded();
                 closeDecodeState();
             }
         }
+    }
+
+    /**
+     * Closes the records of the batch that a decoder did not finish, so that a fetch that waits for the application
+     * thread holds no decompression array. After an error the records stay open, because the application thread may
+     * read the failed record again.
+     */
+    private void closeUnfinishedBatch() {
+        if (cachedRecordException != null || deferredException != null || corruptLastRecord)
+            return;
+        reopenCurrentBatch = records != null;
+        try {
+            maybeCloseRecordStream();
+        } catch (RuntimeException | Error e) {
+            deferredException = e;
+        }
+        // both may keep the decompression array alive
+        lastRecord = null;
+        decompressionArray = null;
     }
 
     // Called by the application thread when it owns the decode state.
@@ -438,6 +489,11 @@ public class CompletedFetch {
 
     private Record nextFetchedRecord(FetchConfig fetchConfig, BufferSupplier bufferSupplier) {
         while (true) {
+            if (reopenCurrentBatch) {
+                // The records before nextFetchOffset are skipped below.
+                reopenCurrentBatch = false;
+                openCurrentBatch(bufferSupplier);
+            }
             if (records == null || !records.hasNext()) {
                 maybeCloseRecordStream();
 
@@ -475,16 +531,7 @@ public class CompletedFetch {
                     }
                 }
 
-                // For magic v2 data batches, read the records without creating any object for each record
-                if (reuseRecords && currentBatch instanceof DefaultRecordBatch && !currentBatch.isControlBatch()) {
-                    records = ((DefaultRecordBatch) currentBatch).reusingIterator(bufferSupplier, decompressionArray);
-                    // the iterator owns the array until it is closed
-                    decompressionArray = null;
-                } else {
-                    // The records of this iterator, and their headers, may point into the response.
-                    responseMayBeReferenced = true;
-                    records = currentBatch.streamingIterator(bufferSupplier);
-                }
+                openCurrentBatch(bufferSupplier);
             } else {
                 Record record = records.next();
                 // skip any records out of range
@@ -501,6 +548,19 @@ public class CompletedFetch {
                     }
                 }
             }
+        }
+    }
+
+    private void openCurrentBatch(BufferSupplier bufferSupplier) {
+        // For magic v2 data batches, read the records without creating any object for each record
+        if (reuseRecords && currentBatch instanceof DefaultRecordBatch && !currentBatch.isControlBatch()) {
+            records = ((DefaultRecordBatch) currentBatch).reusingIterator(bufferSupplier, decompressionArray);
+            // the iterator owns the array until it is closed
+            decompressionArray = null;
+        } else {
+            // The records of this iterator, and their headers, may point into the response.
+            responseMayBeReferenced = true;
+            records = currentBatch.streamingIterator(bufferSupplier);
         }
     }
 
@@ -524,19 +584,16 @@ public class CompletedFetch {
         if (predecoded != null && !isConsumed) {
             if (maxRecords <= 0)
                 return Collections.emptyList();
-            int end = (int) Math.min((long) predecodedPos + maxRecords, predecoded.size());
-            // A view, not a copy: copying the references would cost about as much as decoding did.
-            @SuppressWarnings({"unchecked", "rawtypes"})
-            List<ConsumerRecord<K, V>> all = (List) predecoded;
-            List<ConsumerRecord<K, V>> records = predecodedPos == 0 && end == all.size() ? all : all.subList(predecodedPos, end);
-            predecodedPos = end;
-            if (end < all.size()) {
+            List<ConsumerRecord<K, V>> records = takePredecoded(maxRecords);
+            int bytesBefore = predecodedPos == 0 ? 0 : predecodedBytes[predecodedPos - 1];
+            predecodedPos += records.size();
+            releaseReservedBytes(predecodedBytes[predecodedPos - 1] - bytesBefore);
+            if (predecodedPos < predecodedCount) {
                 ConsumerRecord<K, V> last = records.get(records.size() - 1);
                 appNextFetchOffset = last.offset() + 1;
                 appLastEpoch = last.leaderEpoch();
             } else {
-                predecoded = null;
-                predecodedBytes = null;
+                dropPredecoded();
                 syncAppView();
             }
             return records;
@@ -550,12 +607,58 @@ public class CompletedFetch {
         }
     }
 
+    /** Takes records from the first page. A whole page is taken as it is, and a part of a page is copied. */
+    private <K, V> List<ConsumerRecord<K, V>> takePredecoded(int maxRecords) {
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        List<ConsumerRecord<K, V>> page = (List) predecoded.peekFirst();
+        int start = predecodedPagePos;
+        int end = (int) Math.min((long) start + maxRecords, page.size());
+        if (end == page.size()) {
+            predecoded.pollFirst();
+            predecodedPagePos = 0;
+        } else {
+            predecodedPagePos = end;
+        }
+        return start == 0 && end == page.size() ? page : new ArrayList<>(page.subList(start, end));
+    }
+
+    // Called on a decoder thread.
+    private void addPredecoded(ConsumerRecord<?, ?> record, int maxPageSize) {
+        List<ConsumerRecord<?, ?>> page = predecoded.peekLast();
+        if (page == null || page.size() >= maxPageSize) {
+            page = new ArrayList<>();
+            predecoded.addLast(page);
+        }
+        page.add(record);
+        if (predecodedBytes == null)
+            predecodedBytes = new int[64];
+        else if (predecodedCount == predecodedBytes.length)
+            predecodedBytes = Arrays.copyOf(predecodedBytes, predecodedCount * 2);
+        predecodedBytes[predecodedCount++] = bytesRead;
+    }
+
+    // Called on a decoder thread. Reserves in larger steps, because all decoder threads share the limit.
+    private boolean reserveFor(Record record) {
+        long missing = (long) bytesRead + record.sizeInBytes() - reservedBytes;
+        if (missing <= 0)
+            return true;
+        long step = Math.max(missing, RESERVE_STEP_BYTES);
+        if (!decodedBytesLimit.tryReserve(step)) {
+            step = missing;
+            if (!decodedBytesLimit.tryReserve(step))
+                return false;
+        }
+        reservedBytes += step;
+        return true;
+    }
+
     /**
      * Decodes up to {@code maxRecords} records into {@code records}.
      *
      * @param bufferSupplier the decompression buffers to use
-     * @param quiet true on a decoder thread: the decode stops when this fetch is drained or the thread is interrupted,
-     *              and an error is kept for the application thread instead of raised
+     * @param quiet true on a decoder thread: the records go to {@code predecoded} instead of {@code records}, the
+     *              decode stops when this fetch is drained, the thread is interrupted or the limit of decoded bytes
+     *              is reached, and an error is kept for the application thread instead of raised
      */
     private <K, V> List<ConsumerRecord<K, V>> decode(FetchConfig fetchConfig,
                                                      Deserializers<K, V> deserializers,
@@ -582,17 +685,19 @@ public class CompletedFetch {
                     corruptLastRecord = false;
                 }
 
-                if (lastRecord == null)
+                if (lastRecord == null || quiet && !reserveFor(lastRecord))
                     break;
 
                 // lastEpoch is the leader epoch of the current batch, so all its records can share it
                 TimestampType timestampType = currentBatch.timestampType();
                 ConsumerRecord<K, V> record = parseRecord(deserializers, partition, lastEpoch, timestampType, lastRecord);
-                records.add(record);
                 recordsRead++;
                 bytesRead += lastRecord.sizeInBytes();
                 nextFetchOffset = lastRecord.offset() + 1;
-                keepDecodedBytes(quiet, records.size() - 1);
+                if (quiet)
+                    addPredecoded(record, fetchConfig.maxPollRecords);
+                else
+                    records.add(record);
                 // In some cases, the deserialization may have thrown an exception and the retry may succeed,
                 // we allow user to move forward in this case.
                 cachedRecordException = null;
@@ -647,17 +752,6 @@ public class CompletedFetch {
     // An error is raised only on the application thread, and only if no record can be returned before it.
     private static boolean raise(List<?> records, boolean quiet) {
         return records.isEmpty() && !quiet;
-    }
-
-    // On a decoder thread, keeps the bytes read so far for the record at the given index of the decoded records.
-    private void keepDecodedBytes(boolean quiet, int index) {
-        if (!quiet)
-            return;
-        if (predecodedBytes == null)
-            predecodedBytes = new int[64];
-        else if (index == predecodedBytes.length)
-            predecodedBytes = Arrays.copyOf(predecodedBytes, index * 2);
-        predecodedBytes[index] = bytesRead;
     }
 
     /**

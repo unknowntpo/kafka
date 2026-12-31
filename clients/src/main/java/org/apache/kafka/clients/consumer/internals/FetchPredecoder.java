@@ -33,22 +33,29 @@ import java.util.concurrent.atomic.AtomicInteger;
  * {@link CompletedFetch} that no decoder has started, it decodes it itself, so it never waits for the queue.
  * A fetch that does not fit into the queue is left to the application thread as well.
  *
+ * <p>The decoded records that wait for the application thread are bounded, see {@link DecodedBytesLimit}. A decoder
+ * that reaches the bound in the middle of a fetch leaves the rest of it to the application thread.
+ *
  * <p>The deserializers are called from several threads at once, so this is only used with the deserializers of
  * this project that keep no state between calls, see {@link Deserializers#simple()}.
  */
 final class FetchPredecoder<K, V> implements AutoCloseable {
 
     private static final int MAX_QUEUED_DECODES = 256;
+    private static final long DEFAULT_DECODED_LIMIT_BYTES = 8 * 1024 * 1024;
 
     private final FetchConfig fetchConfig;
     private final Deserializers<K, V> deserializers;
     // The decompression buffers of all decoder threads. BufferSupplier.create() is not thread-safe.
     private final BufferSupplier bufferSupplier = new SharedBufferSupplier();
     private final ThreadPoolExecutor executor;
+    private final DecodedBytesLimit decodedBytesLimit;
 
     FetchPredecoder(FetchConfig fetchConfig, Deserializers<K, V> deserializers, int threads) {
         this.fetchConfig = fetchConfig;
         this.deserializers = deserializers;
+        // Measurement switch: the most decoded bytes that wait for poll(). With 0 there is no limit.
+        this.decodedBytesLimit = new DecodedBytesLimit(Long.getLong("c3x.decodedLimitBytes", DEFAULT_DECODED_LIMIT_BYTES));
         AtomicInteger id = new AtomicInteger();
         this.executor = new ThreadPoolExecutor(threads, threads, 1, TimeUnit.SECONDS,
                 new LinkedBlockingQueue<>(MAX_QUEUED_DECODES), r -> {
@@ -80,12 +87,24 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
      * thread takes or drops it.
      */
     void submit(CompletedFetch completedFetch) {
-        Runnable decode = () -> completedFetch.predecode(fetchConfig, deserializers, bufferSupplier);
+        Runnable decode = () -> decode(completedFetch);
         completedFetch.setQueuedDecodeCancellation(() -> executor.remove(decode));
         executor.execute(decode);
         // Another thread may have taken the fetch before it was in the queue.
         if (!completedFetch.isWaitingForDecoder())
             executor.remove(decode);
+    }
+
+    // Called on a decoder thread. While it waits for room, the application thread can still take the fetch.
+    private void decode(CompletedFetch completedFetch) {
+        try {
+            decodedBytesLimit.awaitRoom();
+        } catch (InterruptedException e) {
+            // stopped: the application thread decodes this fetch
+            Thread.currentThread().interrupt();
+            return;
+        }
+        completedFetch.predecode(fetchConfig, deserializers, bufferSupplier, decodedBytesLimit);
     }
 
     /**
