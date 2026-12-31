@@ -786,6 +786,26 @@ public class FetchPredecoderTest {
         assertEquals(List.of(0L, 1L, 2L, 3L, 4L), offsets(firstPage));
     }
 
+    /**
+     * After a poll that took a part of a page, each later poll still gets all its records from one call, although they
+     * are in two pages. With one call per page, each poll would do the work of a call twice.
+     */
+    @Test
+    public void testRecordsOfTwoPagesAreTakenTogether() throws Exception {
+        FetchConfig config = configWithMaxPollRecords(4);
+        DecodedBytesLimit limit = new DecodedBytesLimit(1024 * 1024);
+        CompletedFetch fetch = newFetch(i -> new byte[1000], 2, Compression.NONE);
+        join(start(() -> fetch.predecode(config, bytes, BufferSupplier.create(), limit)));
+        long allRecords = limit.reserved();
+
+        assertEquals(List.of(0L, 1L, 2L), offsets(fetch.fetchRecords(config, bytes, 3)));
+        assertEquals(List.of(3L, 4L, 5L, 6L), offsets(fetch.fetchRecords(config, bytes, 4)));
+        assertEquals(7, fetch.nextFetchOffset());
+        assertEquals(allRecords * 3 / 10, limit.reserved(), 10);
+        assertEquals(List.of(7L, 8L, 9L), offsets(fetch.fetchRecords(config, bytes, 4)));
+        assertEquals(0, limit.reserved());
+    }
+
     private static <K, V> List<Long> readAll(CompletedFetch fetch, Deserializers<K, V> deserializers) throws InterruptedException {
         List<Long> offsets = new ArrayList<>();
         TestUtils.waitForCondition(() -> {
