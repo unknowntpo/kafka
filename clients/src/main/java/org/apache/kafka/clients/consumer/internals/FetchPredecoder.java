@@ -55,7 +55,7 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
         this.decodedBytesLimit = decodedBytesLimit;
         AtomicInteger id = new AtomicInteger();
         this.executor = new ThreadPoolExecutor(threads, threads, 1, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(256), r -> {
+                new LinkedBlockingQueue<>(), r -> {
             Thread t = new Thread(r, "consumer-fetch-decoder-" + id.getAndIncrement());
             t.setDaemon(true);
             return t;

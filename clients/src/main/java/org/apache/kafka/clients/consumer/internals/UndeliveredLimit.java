@@ -29,7 +29,7 @@ package org.apache.kafka.clients.consumer.internals;
  *
  * <p>More data than the limit can wait in these cases:
  * <ul>
- *     <li>Data of paused partitions uses up the quota of a broker, so the others need more.</li>
+ *     <li>Data of paused partitions uses up the quota of a broker, see {@link #maxBytesBesidePausedData}.</li>
  *     <li>A broker returns the first batch even if it is larger than what the request asked for.</li>
  *     <li>The number of brokers grows, so that the quotas get smaller than the data that is already there.</li>
  * </ul>
@@ -82,6 +82,23 @@ final class UndeliveredLimit {
      * @return the most bytes that the fetch may ask for, or 0 if the broker gets no fetch now
      */
     int maxBytes(long quota, long used, boolean hasDeliverableData, FetchConfig fetchConfig, FetchBufferStats stats) {
-        return fetchConfig.maxBytes;
+        if (used <= quota / 2)
+            return (int) Math.max(1, Math.min(quota - used, fetchConfig.maxBytes));
+        return hasDeliverableData ? 0 : maxBytesBesidePausedData(quota - used, fetchConfig, stats);
+    }
+
+    /**
+     * Only data of paused partitions waits, and it uses more than half of the quota. The application may never resume
+     * them, so without a fetch the other partitions of the broker would get no data any more. They get a small fetch,
+     * even if the consumer then holds more than the limit. The next one is sent only after this data was returned.
+     *
+     * <p>This is the only place that decides what happens when paused data is in the way.
+     */
+    private static int maxBytesBesidePausedData(long room, FetchConfig fetchConfig, FetchBufferStats stats) {
+        int small = Math.max(1, Math.min(fetchConfig.fetchSize, fetchConfig.maxBytes));
+        if (room >= small)
+            return (int) Math.min(room, fetchConfig.maxBytes);
+        stats.fetchesBeyondLimitCount.incrementAndGet();
+        return small;
     }
 }

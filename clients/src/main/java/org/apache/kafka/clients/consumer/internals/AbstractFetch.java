@@ -446,19 +446,18 @@ public abstract class AbstractFetch implements Closeable {
             return new FetchRequestPreparationResult(Map.of(), false);
         }
 
+        // Without a fetch session the broker fills the response in the order of the request. So partitions that have
+        // buffered data come last. Otherwise the same partitions could get all the room again.
         Map<TopicPartition, Node> nodes = new LinkedHashMap<>();
         Map<TopicPartition, Node> nodesOfBuffered = new LinkedHashMap<>();
         for (TopicPartition partition : fetchablePartitions) {
             maybeNodeForPosition(partition, positionForPartition(partition), currentTimeMs).ifPresent(node ->
-                    {
-                        if (buffered.containsKey(partition))
-                            nodesOfBuffered.put(partition, node);
-                        if (prefetch() || !buffered.containsKey(partition))
-                            nodes.put(partition, node);
-                    });
+                    (buffered.containsKey(partition) ? nodesOfBuffered : nodes).put(partition, node));
         }
         // With prefetch, a partition that has buffered data is a candidate too. Without it, only the partitions
         // that have no buffered data are candidates.
+        if (prefetch())
+            nodes.putAll(nodesOfBuffered);
 
         Set<Integer> nodesWithDeliverableData = new HashSet<>();
         nodesOfBuffered.values().forEach(node -> nodesWithDeliverableData.add(node.id()));
@@ -523,7 +522,8 @@ public abstract class AbstractFetch implements Closeable {
         // buffered and every partition was skipped (for example, due to reconnect backoff or an in-flight
         // request), the state will only change over time. An immediate wakeup would therefore just busy-loop
         // the caller instead of respecting its normal backoff.
-        boolean hasConsumableBufferedData = buffered.keySet().stream().anyMatch(subscriptions::isFetchable);
+        // While a decoder thread works on the next fetch there is no progress either, and its end wakes the buffer.
+        boolean hasConsumableBufferedData = fetchBuffer.hasReadyFetch(subscriptions::isFetchable);
         return new FetchRequestPreparationResult(convert(fetchable), fetchable.isEmpty() && hasConsumableBufferedData);
     }
 
