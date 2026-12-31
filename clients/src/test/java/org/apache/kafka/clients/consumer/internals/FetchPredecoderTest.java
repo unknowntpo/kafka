@@ -156,6 +156,32 @@ public class FetchPredecoderTest {
         assertTrue(fetch.fetchRecords(CONFIG, bytes, 10).isEmpty());
     }
 
+    /** Two threads drop a fetch at the same moment while it is decoded. Both calls end, and the decoder cleans up. */
+    @Test
+    public void testTwoThreadsDrainWhileDecodeIsInFlight() throws Exception {
+        for (int round = 0; round < 1000; round++) {
+            CompletedFetch fetch = newFetch(i -> ("value-" + i).getBytes(), 2, Compression.lz4().build());
+            BlockingBufferSupplier supplier = new BlockingBufferSupplier();
+            Thread decoder = start(() -> fetch.predecode(CONFIG, bytes, supplier, NO_LIMIT));
+            assertTrue(supplier.entered.await(WAIT_MS, TimeUnit.MILLISECONDS));
+
+            AtomicInteger arrived = new AtomicInteger();
+            Runnable drainWithTheOther = () -> {
+                arrived.incrementAndGet();
+                while (arrived.get() < 2)
+                    Thread.onSpinWait();
+                fetch.drain();
+            };
+            Thread first = start(drainWithTheOther);
+            Thread second = start(drainWithTheOther);
+            join(first);
+            join(second);
+
+            supplier.proceed.countDown();
+            join(decoder);
+        }
+    }
+
     /**
      * A fetch that a decoder decoded and the application thread took to the end gives the array back, as it does
      * without a decoder.
