@@ -102,8 +102,10 @@ public class UndeliveredLimitTest {
             long decoded = Math.min(32 * mib, limit / 3);
             assertTrue(undelivered.decoded().tryReserve(decoded));
             assertFalse(undelivered.decoded().tryReserve(1));
-            assertEquals(limit - decoded, undelivered.plan(Set.of(0)).quota);
-            assertEquals((limit - decoded) / 4, undelivered.plan(Set.of(0, 1, 2, 3)).quota);
+            undelivered.plan(Set.of(0));
+            assertEquals(limit - decoded, undelivered.stats().nodeQuotas.get(0).quotaBytes);
+            undelivered.plan(Set.of(0, 1, 2, 3));
+            assertEquals((limit - decoded) / 4, undelivered.stats().nodeQuotas.get(3).quotaBytes);
         }
     }
 
@@ -113,7 +115,7 @@ public class UndeliveredLimitTest {
         Consumer consumer = new Consumer();
         List<FullResponseBroker> brokers = new ArrayList<>();
         for (int i = 0; i < 3; i++)
-            brokers.add(new FullResponseBroker(consumer, i, partitions(8 * i, 8 * i + 8)));
+            brokers.add(new FullResponseBroker(consumer, i, partitions(2 * i, 2 * i + 2)));
         consumer.start();
 
         for (int round = 0; round < 20; round++) {
@@ -131,20 +133,20 @@ public class UndeliveredLimitTest {
         assertEquals(3, consumer.stats().nodeQuotas.size());
     }
 
-    /** The second request asks only for what is left of the quota. */
+    /** One response is as large as allowed and is not read yet. The next one still fits, and the third one waits. */
     @Test
-    public void testRequestAsksForTheRestOfTheQuota() {
+    public void testTwoFullResponsesFit() {
         Consumer consumer = new Consumer();
-        FullResponseBroker broker = new FullResponseBroker(consumer, 0, partitions(0, 2));
+        FullResponseBroker broker = new FullResponseBroker(consumer, 0, partitions(0, 4));
         consumer.start();
 
-        Map<Integer, FetchRequest> first = consumer.sendFetches();
-        assertEquals(FETCHED_LIMIT, first.get(0).maxBytes());
-        broker.answer(first);
-        long used = consumer.fetchedBytes();
-        assertTrue(used > 0 && used <= 2 * PARTITION_MAX_BYTES);
-
-        assertEquals(FETCHED_LIMIT - used, consumer.sendFetches().get(0).maxBytes());
+        for (int i = 1; i <= 2; i++) {
+            Map<Integer, FetchRequest> requests = consumer.sendFetches();
+            assertEquals(FETCHED_LIMIT / 2, requests.get(0).maxBytes());
+            broker.answer(requests);
+            assertEquals(i * FETCHED_LIMIT / 2, consumer.fetchedBytes());
+        }
+        assertEquals(Map.of(), consumer.sendFetches());
     }
 
     /**
@@ -227,11 +229,12 @@ public class UndeliveredLimitTest {
     @Test
     public void testPausedDataIsDroppedWhenAnotherPartitionNeedsRoom() {
         Consumer consumer = new Consumer();
-        PausedHoarder hoarder = new PausedHoarder(consumer, partitions(0, 8));
-        WaitingPartition waiting = new WaitingPartition(consumer, tp(8));
-        FullResponseBroker broker = new FullResponseBroker(consumer, 0, partitions(0, 9));
+        PausedHoarder hoarder = new PausedHoarder(consumer, partitions(0, 4));
+        WaitingPartition waiting = new WaitingPartition(consumer, tp(4));
+        FullResponseBroker broker = new FullResponseBroker(consumer, 0, partitions(0, 5));
         consumer.start();
         waiting.pause();
+        broker.answer(consumer.sendFetches());
         broker.answer(consumer.sendFetches());
         assertTrue(consumer.fetchedBytes() > FETCHED_LIMIT - PARTITION_MAX_BYTES, consumer.fetchedBytes() + " bytes wait");
         hoarder.pause();
@@ -334,7 +337,7 @@ public class UndeliveredLimitTest {
         broker.answer(consumer.sendFetches());
 
         assertEquals(1, consumer.stats().oversizedResponseCount.get());
-        assertEquals(consumer.fetchedBytes() - FETCHED_LIMIT, consumer.stats().oversizedResponseBytes.get());
+        assertEquals(consumer.fetchedBytes() - FETCHED_LIMIT / 2, consumer.stats().oversizedResponseBytes.get());
         assertEquals(Map.of(), consumer.sendFetches());
         assertEquals(Set.of(tp(0)), consumer.read(2));
         assertEquals(Set.of(0), consumer.sendFetches().keySet());
@@ -344,11 +347,12 @@ public class UndeliveredLimitTest {
     @Test
     public void testAnotherBrokerDoesNotRaiseTheTotal() {
         Consumer consumer = new Consumer();
-        FullResponseBroker first = new FullResponseBroker(consumer, 0, partitions(0, 8));
-        FullResponseBroker second = new FullResponseBroker(consumer, 1, partitions(8, 16));
-        PausedHoarder partitionsOfSecond = new PausedHoarder(consumer, partitions(8, 16));
+        FullResponseBroker first = new FullResponseBroker(consumer, 0, partitions(0, 4));
+        FullResponseBroker second = new FullResponseBroker(consumer, 1, partitions(4, 8));
+        PausedHoarder partitionsOfSecond = new PausedHoarder(consumer, partitions(4, 8));
         consumer.start();
         partitionsOfSecond.pause();
+        first.answer(consumer.sendFetches());
         first.answer(consumer.sendFetches());
         assertEquals(FETCHED_LIMIT, consumer.fetchedBytes());
         partitionsOfSecond.resume();
@@ -372,14 +376,14 @@ public class UndeliveredLimitTest {
         BrokenBroker broker = new BrokenBroker(consumer, tp(0));
         consumer.start();
         for (int round = 0; round < 3; round++) {
-            assertEquals(FETCHED_LIMIT, consumer.sendFetches().get(0).maxBytes(), "in round " + round);
-            assertEquals(FETCHED_LIMIT, consumer.stats().chargedBytes.get());
+            assertEquals(FETCHED_LIMIT / 2, consumer.sendFetches().get(0).maxBytes(), "in round " + round);
+            assertEquals(FETCHED_LIMIT / 2, consumer.stats().chargedBytes.get());
             broker.disconnect();
             assertEquals(0, consumer.stats().chargedBytes.get());
         }
     }
 
-    /** (c) One broker has used up its quota. The other one can still ask for a whole quota. */
+    /** (c) One broker has used up its quota. The other one can still send its fetches. */
     @Test
     public void testBrokerWithMuchDataDoesNotStopTheOthers() {
         Consumer consumer = new Consumer();
@@ -394,7 +398,7 @@ public class UndeliveredLimitTest {
         for (int round = 0; round < 10; round++) {
             Map<Integer, FetchRequest> requests = consumer.sendFetches();
             assertTrue(requests.containsKey(1), "no fetch in round " + round);
-            assertEquals(FETCHED_LIMIT / 2, requests.get(1).maxBytes(), "in round " + round);
+            assertEquals(FETCHED_LIMIT / 4, requests.get(1).maxBytes(), "in round " + round);
             greedyBroker.answer(requests);
             quietBroker.answer(requests);
         }

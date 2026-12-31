@@ -69,7 +69,7 @@ public class FetchBuffer implements AutoCloseable {
     private final UndeliveredLimit limit;
     // What the network thread asks to drop, see askToDropPausedData. Written with the lock.
     private volatile Map<Integer, Long> bytesToDropByNode = Map.of();
-    // See wasDropped
+    // Partitions whose data was dropped to make room, and of which no record was returned since
     private final Set<TopicPartition> droppedPartitions = ConcurrentHashMap.newKeySet();
 
     // Partitions whose buffered data was found stale by the application thread. No prefetch is sent for them
@@ -214,11 +214,6 @@ public class FetchBuffer implements AutoCloseable {
             }
         }
         return toDrop;
-    }
-
-    /** Whether data of the partition was dropped to make room, and no record of it was returned since. */
-    boolean wasDropped(TopicPartition partition) {
-        return droppedPartitions.contains(partition);
     }
 
     /** Called when records of the partition are returned to the application. */

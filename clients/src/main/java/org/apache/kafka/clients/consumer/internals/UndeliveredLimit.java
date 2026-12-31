@@ -36,8 +36,9 @@ import java.util.Set;
  *         that uses up its quota stops only itself.</li>
  * </ul>
  *
- * <p>A broker gets a fetch only when at least half of its quota is free. So the consumer does not send many small
- * fetches when it is near the limit. If data of paused partitions is in the way of a partition that the application
+ * <p>A request asks for no more than half of the quota, so the next response fits while the application still reads
+ * the last one. A broker gets a fetch only when that much is free, so the consumer does not send many small fetches when
+ * it is near the limit. If data of paused partitions is in the way of a partition that the application
  * wants to read, the application thread drops it, see {@link FetchBuffer#dropPausedDataIfAsked}.
  *
  * <p>There is one exception: a broker returns the first batch even if it is larger than what the request asked for.
@@ -155,24 +156,22 @@ final class UndeliveredLimit {
 
     /** The fetches that the network thread is about to send in one go. */
     final class Plan {
-        final long quota;
+        private final long bytesPerFetch;
         private long plannedBytes;
 
         private Plan(long quota) {
-            this.quota = quota;
+            this.bytesPerFetch = quota / 2;
         }
 
         /**
-         * @param half true to ask for no more than half of the quota
          * @return the most bytes that the next fetch of the broker asks for, or 0 if it gets no fetch now
          */
-        int maxBytes(int node, boolean half, FetchConfig fetchConfig) {
+        int maxBytes(int node, FetchConfig fetchConfig) {
             synchronized (UndeliveredLimit.this) {
                 long free = Math.min(freeOfQuota(node), fetchedBytes - totalBytes - plannedBytes);
-                if (free < quota - quota / 2)
+                if (free < bytesPerFetch)
                     return 0;
-                long most = half ? quota - quota / 2 : free;
-                int maxBytes = (int) Math.max(1, Math.min(most, fetchConfig.maxBytes));
+                int maxBytes = (int) Math.max(1, Math.min(bytesPerFetch, fetchConfig.maxBytes));
                 plannedBytes += maxBytes;
                 return maxBytes;
             }
@@ -184,13 +183,13 @@ final class UndeliveredLimit {
          */
         Map<Integer, Long> bytesToFree(int node) {
             synchronized (UndeliveredLimit.this) {
-                long missing = quota - quota / 2 - freeOfQuota(node);
+                long missing = bytesPerFetch - freeOfQuota(node);
                 if (missing > 0)
                     return Map.of(node, missing);
                 Map<Integer, Long> bytes = new HashMap<>();
                 stats.nodeQuotas.forEach((other, use) -> {
-                    if (use.usedBytes > quota)
-                        bytes.put(other, use.usedBytes - quota);
+                    if (use.usedBytes > use.quotaBytes)
+                        bytes.put(other, use.usedBytes - use.quotaBytes);
                 });
                 return bytes;
             }
@@ -198,7 +197,7 @@ final class UndeliveredLimit {
 
         private long freeOfQuota(int node) {
             NodeQuota use = use(node);
-            return quota - use.usedBytes - use.reservedBytes;
+            return use.quotaBytes - use.usedBytes - use.reservedBytes;
         }
     }
 }

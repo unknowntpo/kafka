@@ -277,8 +277,8 @@ public abstract class AbstractFetch implements Closeable {
                 );
             }
         } finally {
-            // none, unless the response was invalid
-            for (; partsToAdd > 0; partsToAdd--)
+            // Some are left only if the response was invalid.
+            for (; fetchedResponse != null && partsToAdd > 0; partsToAdd--)
                 fetchedResponse.release();
             removePendingFetchRequest(fetchTarget, data.metadata().sessionId());
         }
@@ -461,31 +461,13 @@ public abstract class AbstractFetch implements Closeable {
             return new FetchRequestPreparationResult(Map.of(), false);
         }
 
-        // Without a fetch session the broker fills the response in the order of the request. So partitions that have
-        // buffered data come last. Otherwise the same partitions could get all the room again.
-        Map<TopicPartition, Node> nodes = new LinkedHashMap<>();
-        Map<TopicPartition, Node> nodesOfBuffered = new LinkedHashMap<>();
-        for (TopicPartition partition : fetchablePartitions) {
-            maybeNodeForPosition(partition, positionForPartition(partition), currentTimeMs).ifPresent(node ->
-                    (buffered.containsKey(partition) ? nodesOfBuffered : nodes).put(partition, node));
-        }
-        // With prefetch, a partition that has buffered data is a candidate too. Without it, only the partitions
-        // that have no buffered data are candidates.
-        if (prefetch())
-            nodes.putAll(nodesOfBuffered);
-
-        Set<Integer> nodesWithDeliverableData = new HashSet<>();
-        nodesOfBuffered.values().forEach(node -> nodesWithDeliverableData.add(node.id()));
+        Map<TopicPartition, Node> nodesOfBuffered = new HashMap<>();
+        Map<TopicPartition, Node> nodes = candidates(fetchablePartitions, buffered.keySet(), nodesOfBuffered, currentTimeMs);
         Set<Integer> blockedNodes = prefetchBlockedNodes(buffered, nodesOfBuffered);
         Set<Integer> nodeIds = new HashSet<>();
-        Set<Integer> nodesWithDroppedData = new HashSet<>();
-        nodes.forEach((partition, node) -> {
-            nodeIds.add(node.id());
-            if (fetchBuffer.wasDropped(partition))
-                nodesWithDroppedData.add(node.id());
-        });
+        nodes.values().forEach(node -> nodeIds.add(node.id()));
         UndeliveredLimit.Plan plan = fetchBuffer.limit().plan(nodeIds);
-        Map<Integer, Long> bytesToFree = new HashMap<>();
+        Set<Integer> nodesWithoutRoom = new HashSet<>();
         requestMaxBytes.clear();
 
         for (Map.Entry<TopicPartition, Node> entry : nodes.entrySet()) {
@@ -508,11 +490,9 @@ public abstract class AbstractFetch implements Closeable {
                 // entire fetch session being evicted. So a node gets no request while one of its buffered
                 // partitions cannot be prefetched, or while its buffered data is over the prefetch limit.
                 log.trace("Skipping fetch for partition {} because its leader node {} hosts buffered partitions", partition, node);
-            } else if (prefetch() && requestMaxBytes.computeIfAbsent(node.id(),
-                    id -> plan.maxBytes(id, nodesWithDroppedData.contains(id), fetchConfig)) == 0) {
+            } else if (prefetch() && requestMaxBytes.computeIfAbsent(node.id(), id -> plan.maxBytes(id, fetchConfig)) == 0) {
                 log.trace("Skipping fetch for partition {} because the data of node {} that waits uses its quota", partition, node);
-                if (!nodesWithDeliverableData.contains(node.id()))
-                    bytesToFree.putAll(plan.bytesToFree(node.id()));
+                nodesWithoutRoom.add(node.id());
             } else {
                 // if there is a leader and no in-flight requests, issue a new fetch
                 FetchSessionHandler.Builder builder = fetchable.computeIfAbsent(node, k -> {
@@ -539,9 +519,8 @@ public abstract class AbstractFetch implements Closeable {
             }
         }
 
-        // The application thread drops the data that is in the way, and the next poll sends the fetch.
-        if (prefetch() && fetchBuffer.askToDropPausedData(bytesToFree, subscriptions::isPaused, subscriptions::isFetchable))
-            fetchBuffer.wakeup();
+        nodesOfBuffered.values().forEach(node -> nodesWithoutRoom.remove(node.id()));
+        askForRoom(plan, nodesWithoutRoom);
 
         // If no request can be sent but a fetchable partition has buffered data, this is a safe point to wake
         // the buffer immediately because progress can be made by consuming the buffered data. If nothing is
@@ -551,6 +530,44 @@ public abstract class AbstractFetch implements Closeable {
         // While a decoder thread works on the next fetch there is no progress either, and its end wakes the buffer.
         boolean hasConsumableBufferedData = fetchBuffer.hasReadyFetch(subscriptions::isFetchable);
         return new FetchRequestPreparationResult(convert(fetchable), fetchable.isEmpty() && hasConsumableBufferedData);
+    }
+
+    /**
+     * Returns the partitions that a fetch may be sent for, and their nodes.
+     *
+     * @param nodesOfBuffered the nodes of the fetchable partitions with buffered data are added to it
+     */
+    private Map<TopicPartition, Node> candidates(List<TopicPartition> fetchablePartitions,
+                                                 Set<TopicPartition> buffered,
+                                                 Map<TopicPartition, Node> nodesOfBuffered,
+                                                 long currentTimeMs) {
+        // Without a fetch session the broker fills the response in the order of the request. So partitions that have
+        // buffered data come last. Otherwise the same partitions could get all the room again.
+        Map<TopicPartition, Node> nodes = new LinkedHashMap<>();
+        Map<TopicPartition, Node> last = new LinkedHashMap<>();
+        for (TopicPartition partition : fetchablePartitions) {
+            maybeNodeForPosition(partition, positionForPartition(partition), currentTimeMs).ifPresent(node ->
+                    (buffered.contains(partition) ? last : nodes).put(partition, node));
+        }
+        nodesOfBuffered.putAll(last);
+        // With prefetch, a partition that has buffered data is a candidate too. Without it, only the partitions
+        // that have no buffered data are candidates.
+        if (prefetch())
+            nodes.putAll(last);
+        return nodes;
+    }
+
+    /**
+     * Asks the application thread to drop the data of paused partitions that is in the way. The next poll then sends
+     * the fetch.
+     *
+     * @param nodesWithoutRoom nodes that got no fetch and have no data that the application can read
+     */
+    private void askForRoom(UndeliveredLimit.Plan plan, Set<Integer> nodesWithoutRoom) {
+        Map<Integer, Long> bytesToFree = new HashMap<>();
+        nodesWithoutRoom.forEach(node -> bytesToFree.putAll(plan.bytesToFree(node)));
+        if (fetchBuffer.askToDropPausedData(bytesToFree, subscriptions::isPaused, subscriptions::isFetchable))
+            fetchBuffer.wakeup();
     }
 
     /**
