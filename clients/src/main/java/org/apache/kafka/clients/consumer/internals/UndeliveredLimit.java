@@ -64,10 +64,10 @@ final class UndeliveredLimit {
     UndeliveredLimit(long limit) {
         if (limit <= 0) {
             this.fetchedBytes = Long.MAX_VALUE;
-            this.decoded = new DecodedBytesLimit(0);
+            this.decoded = new DecodedBytesLimit(0, stats);
         } else {
             long decodedBytes = Math.max(1, Math.min(MAX_DECODED_BYTES, limit / 3));
-            this.decoded = new DecodedBytesLimit(decodedBytes);
+            this.decoded = new DecodedBytesLimit(decodedBytes, stats);
             this.fetchedBytes = Math.max(1, limit - decodedBytes);
         }
     }
@@ -131,6 +131,8 @@ final class UndeliveredLimit {
         }
         use.reservedBytes = 0;
         use.usedBytes += bytes;
+        if (bytes > 0)
+            stats.responseCount.incrementAndGet();
         add(node, bytes - reserved);
         stats.addUndelivered(bytes);
         return new FetchedResponse(this, node, bytes, nextSequence++, parts);

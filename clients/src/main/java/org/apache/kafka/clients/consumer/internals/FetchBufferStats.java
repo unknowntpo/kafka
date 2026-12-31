@@ -41,6 +41,12 @@ final class FetchBufferStats {
     final AtomicLong pausedUndecodeCount = new AtomicLong();
     /** How many decodes a decoder thread ended early because the next record did not fit into the limit. */
     final AtomicLong decodedLimitCount = new AtomicLong();
+    /** How often a decoder thread waited because more than half of the room for decoded records was used. */
+    final AtomicLong decoderWaitCount = new AtomicLong();
+    /** How long the decoder threads waited for that, all together. */
+    final AtomicLong decoderWaitNanos = new AtomicLong();
+    /** How many responses with records were received. */
+    final AtomicLong responseCount = new AtomicLong();
     /** The bytes of the records that the application thread decoded. */
     final AtomicLong applicationDecodedBytes = new AtomicLong();
     /**

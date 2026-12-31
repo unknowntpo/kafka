@@ -34,12 +34,18 @@ final class DecodedBytesLimit {
     private final AtomicInteger waiters = new AtomicInteger();
     private final Lock lock = new ReentrantLock();
     private final Condition roomFreed = lock.newCondition();
+    private final FetchBufferStats stats;
 
     /**
      * @param limit the most bytes that are reserved at once. With 0 or less there is no limit.
      */
     DecodedBytesLimit(long limit) {
+        this(limit, new FetchBufferStats());
+    }
+
+    DecodedBytesLimit(long limit, FetchBufferStats stats) {
         this.limit = limit > 0 ? limit : Long.MAX_VALUE;
+        this.stats = stats;
     }
 
     /**
@@ -50,6 +56,7 @@ final class DecodedBytesLimit {
     void awaitRoom() throws InterruptedException {
         if (hasRoom())
             return;
+        long start = System.nanoTime();
         lock.lockInterruptibly();
         waiters.incrementAndGet();
         try {
@@ -58,6 +65,8 @@ final class DecodedBytesLimit {
         } finally {
             waiters.decrementAndGet();
             lock.unlock();
+            stats.decoderWaitCount.incrementAndGet();
+            stats.decoderWaitNanos.addAndGet(System.nanoTime() - start);
         }
     }
 
