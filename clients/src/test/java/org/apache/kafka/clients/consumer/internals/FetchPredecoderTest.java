@@ -99,6 +99,7 @@ import static org.mockito.Mockito.when;
  */
 public class FetchPredecoderTest {
     private static final TopicPartition TP = new TopicPartition("topic", 0);
+    private static final TopicPartition PAUSED_TP = new TopicPartition("topic", 1);
     private static final int SIZE = 512 * 1024;
     private static final int RECORDS_PER_BATCH = 5;
     private static final long WAIT_MS = 30_000;
@@ -546,6 +547,58 @@ public class FetchPredecoderTest {
         }
     }
 
+    /** The only buffered data is of a paused partition. The poll waits until another partition gets data. */
+    @Test
+    public void testNewDataEndsAPollThatWaitsBesideAPausedPartition() throws Exception {
+        PausedPartition paused = new PausedPartition();
+        try (PollingConsumer consumer = new PollingConsumer(paused)) {
+            FutureTask<ConsumerRecords<byte[], byte[]>> poll = consumer.poll(LONG_POLL);
+            consumer.awaitWaitingPoll();
+
+            paused.buffer.add(newFetch(i -> ("value-" + i).getBytes(), 2, Compression.NONE));
+            assertEquals(ALL_OFFSETS, offsets(poll.get(WAIT_FOR_CALL_MS, TimeUnit.MILLISECONDS)));
+            consumer.assertFewCollections();
+        }
+    }
+
+    @Test
+    public void testWakeupEndsAPollThatWaitsBesideAPausedPartition() throws Exception {
+        try (PollingConsumer consumer = new PollingConsumer(new PausedPartition())) {
+            FutureTask<ConsumerRecords<byte[], byte[]>> poll = consumer.poll(LONG_POLL);
+            consumer.awaitWaitingPoll();
+
+            consumer.consumer.wakeup();
+            assertInstanceOf(WakeupException.class, failureOf(poll));
+            consumer.assertFewCollections();
+        }
+    }
+
+    @Test
+    public void testInterruptEndsAPollThatWaitsBesideAPausedPartition() throws Exception {
+        try (PollingConsumer consumer = new PollingConsumer(new PausedPartition())) {
+            FutureTask<ConsumerRecords<byte[], byte[]>> poll = consumer.poll(LONG_POLL);
+            consumer.awaitWaitingPoll();
+
+            consumer.application.interrupt();
+            assertInstanceOf(InterruptException.class, failureOf(poll));
+            consumer.assertFewCollections();
+        }
+    }
+
+    /** The data of a paused partition is in front of a fetch that is being decoded. The poll waits for the decode. */
+    @Test
+    public void testPollWaitsForARunningDecodeBehindAPausedPartition() throws Exception {
+        try (RunningDecode runningDecode = new RunningDecode(); PollingConsumer consumer = new PollingConsumer(runningDecode)) {
+            consumer.pauseWithDataInFront(runningDecode.buffer);
+            FutureTask<ConsumerRecords<byte[], byte[]>> poll = consumer.poll(LONG_POLL);
+            consumer.awaitWaitingPoll();
+
+            runningDecode.unblock();
+            assertEquals(ALL_OFFSETS, offsets(poll.get(WAIT_FOR_CALL_MS, TimeUnit.MILLISECONDS)));
+            consumer.assertFewCollections();
+        }
+    }
+
     /**
      * close() does not wait until a running decode is done. The decoder may still read the response, so the array of
      * the response is released only when the decoder has stopped. A queued decode never starts.
@@ -880,16 +933,21 @@ public class FetchPredecoderTest {
 
     private CompletedFetch newFetch(ByteBuffer buffer, FetchMetricsAggregator aggregator, ReceiveBufferPool.Lease lease,
                                     BufferSupplier supplier) {
+        return newFetch(TP, buffer, aggregator, lease, supplier);
+    }
+
+    private CompletedFetch newFetch(TopicPartition partition, ByteBuffer buffer, FetchMetricsAggregator aggregator,
+                                    ReceiveBufferPool.Lease lease, BufferSupplier supplier) {
         MemoryRecords records = MemoryRecords.readableRecords(buffer.duplicate());
         LogContext logContext = new LogContext();
         ConsumerSubscriptionState subscriptions = new ConsumerSubscriptionState(logContext, AutoOffsetResetStrategy.NONE);
-        subscriptions.assignFromUser(Set.of(TP));
+        subscriptions.assignFromUser(Set.of(partition));
         CompletedFetch fetch = new CompletedFetch(
                 logContext.logger(CompletedFetch.class),
                 subscriptions,
                 supplier,
-                TP,
-                new FetchResponseData.PartitionData().setPartitionIndex(0).setRecords(records),
+                partition,
+                new FetchResponseData.PartitionData().setPartitionIndex(partition.partition()).setRecords(records),
                 aggregator,
                 0L);
         if (lease != null) {
@@ -1008,26 +1066,73 @@ public class FetchPredecoderTest {
         }
     }
 
-    /** A consumer that reads the buffer of a {@link RunningDecode}. Its calls run on an application thread. */
-    private static final class PollingConsumer implements AutoCloseable {
+    /** A buffer that holds only a fetch of a partition that the application has paused. Nothing decodes it. */
+    private final class PausedPartition {
+        final FetchBuffer buffer = new FetchBuffer(new LogContext());
+
+        PausedPartition() {
+            buffer.add(newPausedFetch());
+        }
+    }
+
+    private CompletedFetch newPausedFetch() {
+        ByteBuffer records = ByteBuffer.allocate(SIZE);
+        writeBatches(records, Compression.NONE, 1, i -> "paused".getBytes());
+        return newFetch(PAUSED_TP, records, mock(FetchMetricsAggregator.class), null, BufferSupplier.create());
+    }
+
+    /** Counts how often the consumer looks into the buffer. */
+    private static final class CountingCollector extends FetchCollector<byte[], byte[]> {
+        final AtomicInteger collections = new AtomicInteger();
+
+        CountingCollector(ConsumerSubscriptionState subscriptions, Deserializers<byte[], byte[]> deserializers) {
+            super(new LogContext(), mock(ConsumerMetadata.class), subscriptions, CONFIG, deserializers,
+                    mock(FetchMetricsManager.class), new MockTime());
+        }
+
+        @Override
+        public Fetch<byte[], byte[]> collectFetch(FetchBuffer fetchBuffer) {
+            collections.incrementAndGet();
+            return super.collectFetch(fetchBuffer);
+        }
+    }
+
+    /**
+     * A consumer that reads the buffer of a {@link RunningDecode} or a {@link PausedPartition}. Its calls run on an
+     * application thread.
+     */
+    private final class PollingConsumer implements AutoCloseable {
         final AsyncKafkaConsumer<byte[], byte[]> consumer;
         Thread application;
         private boolean closed;
 
+        private final ConsumerSubscriptionState subscriptions = assignedAtOffsetZero();
+        private final CountingCollector collector;
+
         PollingConsumer(RunningDecode decode) {
-            ConsumerSubscriptionState subscriptions = assignedAtOffsetZero();
+            this(decode.deserializers, decode.buffer, decode.predecoder);
+        }
+
+        PollingConsumer(PausedPartition paused) {
+            this(bytes, paused.buffer, null);
+            pause();
+        }
+
+        private PollingConsumer(Deserializers<byte[], byte[]> deserializers, FetchBuffer buffer,
+                                FetchPredecoder<byte[], byte[]> predecoder) {
+            collector = new CountingCollector(subscriptions, deserializers);
             ConsumerMetadata metadata = mock(ConsumerMetadata.class);
             Metrics metrics = new Metrics();
-            consumer = new AsyncKafkaConsumer<>(new LogContext(), "client", decode.deserializers, decode.buffer,
-                    decode.predecoder, collector(subscriptions, decode.deserializers), mock(FetchMetricsManager.class),
+            consumer = new AsyncKafkaConsumer<>(new LogContext(), "client", deserializers, buffer,
+                    predecoder, collector, mock(FetchMetricsManager.class),
                     mock(RebalanceCallbackMetricsManager.class), new ConsumerInterceptors<>(List.of(), metrics), Time.SYSTEM,
-                    networkThread(decode.buffer), new LinkedBlockingQueue<>(), mock(CompletableEventReaper.class),
-                    mock(ConsumerRebalanceListenerInvoker.class), metrics, subscriptions, metadata, 100L, 30_000, 1_000,
+                    networkThread(buffer), new LinkedBlockingQueue<>(), mock(CompletableEventReaper.class),
+                    mock(ConsumerRebalanceListenerInvoker.class), metrics, subscriptions, metadata, LONG_POLL.toMillis(), 30_000, 1_000,
                     null, false, new PositionsValidator(new LogContext(), Time.SYSTEM, subscriptions, metadata));
         }
 
         /** Completes each poll event at once. At close it drops the buffered fetches, as the network thread does. */
-        private static ApplicationEventHandler networkThread(FetchBuffer buffer) {
+        private ApplicationEventHandler networkThread(FetchBuffer buffer) {
             ApplicationEventHandler networkThread = mock(ApplicationEventHandler.class);
             when(networkThread.maximumTimeToWait()).thenReturn(LONG_POLL.toMillis());
             doAnswer(invocation -> {
@@ -1063,7 +1168,24 @@ public class FetchPredecoderTest {
 
         void awaitWaitingPoll() throws InterruptedException {
             TestUtils.waitForCondition(() -> application.getState() == Thread.State.TIMED_WAITING, WAIT_MS,
-                    "poll() should wait for the running decode");
+                    "poll() should wait");
+        }
+
+        /** Without a wait it looks into the buffer all the time. */
+        void assertFewCollections() {
+            assertTrue(collector.collections.get() < 10, "looked into the buffer " + collector.collections + " times");
+        }
+
+        private void pause() {
+            subscriptions.assignFromUser(Set.of(TP, PAUSED_TP));
+            subscriptions.seek(TP, 0);
+            subscriptions.seek(PAUSED_TP, 0);
+            subscriptions.pause(PAUSED_TP);
+        }
+
+        void pauseWithDataInFront(FetchBuffer buffer) {
+            pause();
+            buffer.putBack(List.of(newPausedFetch()));
         }
 
         @Override

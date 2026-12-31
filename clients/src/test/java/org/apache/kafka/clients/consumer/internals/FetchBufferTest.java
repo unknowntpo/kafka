@@ -37,6 +37,7 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Properties;
+import java.util.List;
 import java.util.Set;
 
 import static org.apache.kafka.clients.consumer.internals.ConsumerUtils.createFetchMetricsManager;
@@ -218,6 +219,30 @@ public class FetchBufferTest {
             waitingThread.join(Duration.ofSeconds(30).toMillis());
             assertFalse(waitingThread.isAlive());
         }
+    }
+
+    /** Fetches that are put back are not new data. A notification that came from elsewhere is kept. */
+    @Test
+    public void testPutBackDoesNotNotify() {
+        try (FetchBuffer fetchBuffer = new FetchBuffer(logContext)) {
+            fetchBuffer.add(completedFetch(topicAPartition0));
+            assertTrue(isNotified(fetchBuffer));
+
+            fetchBuffer.putBack(List.of(fetchBuffer.poll()));
+            assertFalse(isNotified(fetchBuffer));
+
+            CompletedFetch taken = fetchBuffer.poll();
+            fetchBuffer.wakeup();
+            fetchBuffer.putBack(List.of(taken));
+            assertTrue(isNotified(fetchBuffer));
+        }
+    }
+
+    // Takes the notification, if there is one.
+    private static boolean isNotified(FetchBuffer fetchBuffer) {
+        Timer timer = Time.SYSTEM.timer(Duration.ofSeconds(1));
+        fetchBuffer.awaitWakeup(timer);
+        return !timer.isExpired();
     }
 
     private CompletedFetch completedFetch(TopicPartition tp) {
