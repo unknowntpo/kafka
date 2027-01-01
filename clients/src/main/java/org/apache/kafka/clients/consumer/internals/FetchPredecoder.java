@@ -19,6 +19,7 @@ package org.apache.kafka.clients.consumer.internals;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.common.ClusterResourceListener;
 import org.apache.kafka.common.metrics.Monitorable;
+import org.apache.kafka.common.serialization.Deserializer;
 import org.apache.kafka.common.utils.Utils;
 import org.apache.kafka.common.utils.internals.BufferSupplier;
 
@@ -26,7 +27,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -73,14 +73,14 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
 
     FetchPredecoder(FetchConfig fetchConfig, Deserializers<K, V> deserializers, int threads,
                     DecodedBytesLimit decodedBytesLimit) {
-        this(fetchConfig, deserializers, List.of(), threads, decodedBytesLimit);
+        this(fetchConfig, deserializers, new ConcurrentLinkedQueue<>(), threads, decodedBytesLimit);
     }
 
-    private FetchPredecoder(FetchConfig fetchConfig, Deserializers<K, V> deserializers, List<Deserializers<K, V>> copies,
+    private FetchPredecoder(FetchConfig fetchConfig, Deserializers<K, V> deserializers, Queue<Deserializers<K, V>> copies,
                             int threads, DecodedBytesLimit decodedBytesLimit) {
         this.fetchConfig = fetchConfig;
         this.deserializers = deserializers;
-        this.freeCopies = new ConcurrentLinkedQueue<>(copies);
+        this.freeCopies = copies;
         this.openCopies = new CountDownLatch(copies.size());
         this.decodedBytesLimit = decodedBytesLimit;
         AtomicInteger id = new AtomicInteger();
@@ -114,13 +114,20 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
             return null;
         if (simple)
             return new FetchPredecoder<>(fetchConfig, deserializers, threads, decodedBytesLimit);
-        List<Deserializers<K, V>> copies = new ArrayList<>();
+        Queue<Deserializers<K, V>> copies = new ConcurrentLinkedQueue<>();
+        FetchPredecoder<K, V> predecoder = null;
         try {
             for (int i = 0; i < threads; i++)
                 copies.add(new Deserializers<>(config, null, null, null));
-            return new FetchPredecoder<>(fetchConfig, null, copies, threads, decodedBytesLimit);
+            predecoder = new FetchPredecoder<>(fetchConfig, null, copies, threads, decodedBytesLimit);
+            // Each thread takes a copy and closes it later, so the application thread never waits for close() of a copy.
+            predecoder.executor.prestartAllCoreThreads();
+            return predecoder;
         } catch (Throwable t) {
-            copies.forEach(copy -> Utils.closeQuietly(copy, "deserializers of a decoder thread"));
+            if (predecoder != null)
+                predecoder.stop();
+            for (Deserializers<K, V> copy = copies.poll(); copy != null; copy = copies.poll())
+                Utils.closeQuietly(copy, "deserializers of a decoder thread");
             throw t;
         }
     }
@@ -139,18 +146,19 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
         try {
             worker.run();
         } finally {
-            if (copy != null)
+            if (copy != null) {
                 closeCopy(copy);
+                openCopies.countDown();
+            }
         }
     }
 
-    // An interrupt of the calling thread stops the decoding. It must not stop the cleanup of the deserializers.
-    private void closeCopy(Deserializers<K, V> copy) {
-        boolean interrupted = Thread.interrupted();
-        Utils.closeQuietly(copy, "deserializers of a decoder thread");
-        openCopies.countDown();
-        if (interrupted)
-            Thread.currentThread().interrupt();
+    // The interrupt that stops the thread is not meant for close(), and neither is one that the other close() left.
+    private static void closeCopy(Deserializers<?, ?> copy) {
+        for (Deserializer<?> deserializer : List.of(copy.keyDeserializer(), copy.valueDeserializer())) {
+            Thread.interrupted();
+            Utils.closeQuietly(deserializer, "deserializer of a decoder thread");
+        }
     }
 
     /**
@@ -197,21 +205,21 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
 
     /**
      * Stops the decoder threads and waits at most one second until they have ended and closed their copies. A thread
-     * that needs longer closes its copy later. The calling thread closes the copies that no decoder thread has taken.
+     * that needs longer closes its copy later. An interrupt ends the wait.
      */
     @Override
     public void close() {
         stop();
-        for (Deserializers<K, V> copy = freeCopies.poll(); copy != null; copy = freeCopies.poll())
-            closeCopy(copy);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+        boolean closed = false;
         try {
             executor.awaitTermination(1, TimeUnit.SECONDS);
-            if (!openCopies.await(deadline - System.nanoTime(), TimeUnit.NANOSECONDS))
-                log.warn("{} decoder threads still use their deserializers, and close them when they end", openCopies.getCount());
+            closed = openCopies.await(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+        if (!closed && openCopies.getCount() > 0)
+            log.warn("{} decoder threads still use their deserializers, and close them when they end", openCopies.getCount());
         bufferSupplier.close();
     }
 

@@ -38,6 +38,7 @@ import org.apache.kafka.common.record.internal.MemoryRecordsBuilder;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.ByteBufferDeserializer;
 import org.apache.kafka.common.serialization.Deserializer;
+import org.apache.kafka.common.utils.LogCaptureAppender;
 import org.apache.kafka.common.utils.MockTime;
 import org.apache.kafka.common.utils.internals.BufferSupplier;
 import org.apache.kafka.common.utils.internals.LogContext;
@@ -62,6 +63,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -84,6 +86,8 @@ public class DeserializerCopiesTest {
     private static final int RECORDS = 2 * RECORDS_PER_BATCH;
     private static final int THREADS = 2;
     private static final long WAIT_MS = 30_000;
+    // The time close() may take. It is shorter than the time that a blocked copy waits for the test.
+    private static final long WAIT_FOR_CLOSE_MS = 10_000;
     private static final String PER_THREAD = "c3x.deserializerPerThread";
     private static final String DECODER_THREADS = "c3x.decoderThreads";
     private static final FetchConfig FETCH_CONFIG = new FetchConfig(config(ByteArrayDeserializer.class));
@@ -102,6 +106,8 @@ public class DeserializerCopiesTest {
         InterruptKeepingDeserializer.reset();
         BlockingDeserializer.reset();
         BlockingCloseDeserializer.reset();
+        InterruptLeavingDeserializer.INTERRUPTS.set(0);
+        CloseInterruptRecordingDeserializer.reset();
         HeaderKeepingDeserializer.HEADERS.clear();
     }
 
@@ -187,10 +193,11 @@ public class DeserializerCopiesTest {
     // When and where a copy is closed
 
     @Test
-    public void testStopClosesNoCopyOnTheCallingThread() {
+    public void testTheApplicationThreadClosesNoCopy() {
         try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(LifecycleRecordingDeserializer.class)) {
-            consumer.predecoder.stop();
-            assertEquals(List.of(), LifecycleRecordingDeserializer.closers());
+            consumer.predecoder.close();
+            assertEquals(THREADS, LifecycleRecordingDeserializer.closers().size());
+            assertFalse(LifecycleRecordingDeserializer.closers().contains(Thread.currentThread()));
         }
     }
 
@@ -244,12 +251,26 @@ public class DeserializerCopiesTest {
     }
 
     @Test
-    public void testAnInterruptOfTheCallerDoesNotReachCloseOfAnUnusedCopy() {
-        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(LifecycleRecordingDeserializer.class)) {
-            closeInterrupted(consumer.predecoder);
-            assertEquals(List.of(false, false), LifecycleRecordingDeserializer.INSTANCES.stream()
-                    .filter(instance -> !instance.closers.isEmpty())
-                    .map(instance -> instance.interruptedInClose).collect(Collectors.toList()));
+    public void testAnInterruptThatTheKeyDeserializerLeavesDoesNotReachCloseOfTheValueDeserializer() throws Exception {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(
+                config(InterruptLeavingDeserializer.class, CloseInterruptRecordingDeserializer.class), null, null)) {
+            consumer.predecoder.stop();
+            await(CloseInterruptRecordingDeserializer.closed);
+            assertEquals(THREADS, InterruptLeavingDeserializer.INTERRUPTS.get());
+            assertFalse(CloseInterruptRecordingDeserializer.interrupted);
+        }
+    }
+
+    @Test
+    public void testASecondStopDoesNotInterruptCloseOfACopy() throws Exception {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(CloseInterruptRecordingDeserializer.class)) {
+            CloseInterruptRecordingDeserializer.proceed = new CountDownLatch(1);
+            consumer.predecoder.stop();
+            await(CloseInterruptRecordingDeserializer.closing);
+            consumer.predecoder.stop();
+            CloseInterruptRecordingDeserializer.proceed.countDown();
+            await(CloseInterruptRecordingDeserializer.closed);
+            assertFalse(CloseInterruptRecordingDeserializer.interrupted);
         }
     }
 
@@ -274,21 +295,34 @@ public class DeserializerCopiesTest {
     }
 
     @Test
-    public void testACopyThatBlocksInCloseDoesNotBlockTheConsumer() throws Exception {
+    public void testCopiesThatBlockInCloseDoNotBlockTheConsumer() throws Exception {
         try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(BlockingCloseDeserializer.class)) {
-            CompletedFetch fetch = newFetch(CompressionType.LZ4);
-            consumer.predecoder.submit(fetch);
-            consumer.takeAll(fetch);
-            consumer.predecoder.stop();
-            await(BlockingCloseDeserializer.closing);
+            try {
+                Thread closer = new Thread(consumer.predecoder::close);
+                closer.setDaemon(true);
+                closer.start();
+                await(BlockingCloseDeserializer.closing);
+                closer.join(WAIT_FOR_CLOSE_MS);
+                assertFalse(closer.isAlive());
+                assertEquals(THREADS, BlockingCloseDeserializer.closed.getCount());
+            } finally {
+                BlockingCloseDeserializer.proceed.countDown();
+            }
+            await(BlockingCloseDeserializer.closed);
+        }
+    }
 
-            Thread closer = new Thread(consumer.predecoder::close);
-            closer.setDaemon(true);
-            closer.start();
-            closer.join(WAIT_MS);
-            boolean blocked = closer.isAlive();
-            BlockingCloseDeserializer.proceed.countDown();
-            assertFalse(blocked);
+    @Test
+    public void testAnInterruptedCloseReportsTheCopiesThatAreStillOpen() throws Exception {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(BlockingCloseDeserializer.class);
+             LogCaptureAppender log = LogCaptureAppender.createAndRegister(FetchPredecoder.class)) {
+            try {
+                closeInterrupted(consumer.predecoder);
+                assertEquals(List.of(THREADS + " decoder threads still use their deserializers, and close them when they end"),
+                        log.getMessages());
+            } finally {
+                BlockingCloseDeserializer.proceed.countDown();
+            }
         }
     }
 
@@ -400,9 +434,13 @@ public class DeserializerCopiesTest {
     }
 
     private static ConsumerConfig config(Class<?> valueDeserializer) {
+        return config(ByteArrayDeserializer.class, valueDeserializer);
+    }
+
+    private static ConsumerConfig config(Class<?> keyDeserializer, Class<?> valueDeserializer) {
         return new ConsumerConfig(Map.of(
                 ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, "localhost:9999",
-                ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName(),
+                ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, keyDeserializer.getName(),
                 ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, valueDeserializer.getName()));
     }
 
@@ -580,7 +618,6 @@ public class DeserializerCopiesTest {
         final List<Thread> closers = Collections.synchronizedList(new ArrayList<>());
         volatile int configured;
         volatile Thread caller;
-        volatile boolean interruptedInClose;
 
         public LifecycleRecordingDeserializer() {
             INSTANCES.add(this);
@@ -608,7 +645,6 @@ public class DeserializerCopiesTest {
         @Override
         public void close() {
             closers.add(Thread.currentThread());
-            interruptedInClose = Thread.currentThread().isInterrupted();
         }
     }
 
@@ -702,30 +738,69 @@ public class DeserializerCopiesTest {
         }
     }
 
-    /** The instance that a decoder thread has called stays in close() until the test lets it go on. */
-    public static final class BlockingCloseDeserializer implements Deserializer<byte[]> {
+    /** A copy stays in close() until the test lets it go on. */
+    public static final class BlockingCloseDeserializer extends BytesDeserializerForTest {
+        // opens when all copies are in close()
         static volatile CountDownLatch closing;
         static volatile CountDownLatch proceed;
-
-        private volatile boolean used;
+        static volatile CountDownLatch closed;
 
         static void reset() {
-            closing = new CountDownLatch(1);
+            closing = new CountDownLatch(THREADS);
             proceed = new CountDownLatch(1);
-        }
-
-        @Override
-        public byte[] deserialize(String topic, byte[] data) {
-            used = true;
-            return data;
+            closed = new CountDownLatch(THREADS);
         }
 
         @Override
         public void close() {
-            if (used) {
+            if (onDecoderThread()) {
                 closing.countDown();
                 awaitUninterruptibly(proceed);
+                closed.countDown();
             }
+        }
+    }
+
+    /** As a key deserializer, a copy leaves an interrupt behind when it is closed. */
+    public static final class InterruptLeavingDeserializer extends BytesDeserializerForTest {
+        static final AtomicInteger INTERRUPTS = new AtomicInteger();
+
+        @Override
+        public void close() {
+            if (onDecoderThread()) {
+                INTERRUPTS.incrementAndGet();
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /** Records whether an interrupt reaches close() of a copy, before or while it waits. */
+    public static final class CloseInterruptRecordingDeserializer extends BytesDeserializerForTest {
+        // opens when all copies are in close()
+        static volatile CountDownLatch closing;
+        static volatile CountDownLatch proceed;
+        static volatile CountDownLatch closed;
+        static volatile boolean interrupted;
+
+        static void reset() {
+            closing = new CountDownLatch(THREADS);
+            proceed = new CountDownLatch(0);
+            closed = new CountDownLatch(THREADS);
+            interrupted = false;
+        }
+
+        @Override
+        public void close() {
+            if (!onDecoderThread())
+                return;
+            closing.countDown();
+            try {
+                if (!proceed.await(WAIT_MS, TimeUnit.MILLISECONDS))
+                    throw new IllegalStateException("the test did not go on");
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+            closed.countDown();
         }
     }
 
