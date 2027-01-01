@@ -146,6 +146,8 @@ public class CompletedFetch {
     private int[] predecodedHeaderMemory;
     // The estimated memory of all records that the decoder decoded
     private int decodedMemory;
+    // What a decoded record counts in addition to its size
+    private int recordOverhead = RECORD_OVERHEAD_BYTES;
     // The decompression array that is in decodedMemory already, because a header points into it
     private byte[] countedArray;
     // The bytes reserved for the predecoded records that were not handed out yet
@@ -435,6 +437,9 @@ public class CompletedFetch {
             return;
         try {
             decodedBytesLimit = limit;
+            // Measurement switch: a larger value lets fewer records of a deserializer of the user wait for poll().
+            recordOverhead = deserializers.simple() ? RECORD_OVERHEAD_BYTES
+                    : Integer.getInteger("c3x.customRecordOverhead", RECORD_OVERHEAD_BYTES);
             predecoded = pages;
             decode(fetchConfig, deserializers, bufferSupplier, Integer.MAX_VALUE, true, Collections.emptyList());
             closeUnfinishedBatch();
@@ -781,7 +786,7 @@ public class CompletedFetch {
                 predecodedHeaderMemory = Arrays.copyOf(predecodedHeaderMemory, predecodedCount * 2);
         }
         predecodedBytes[predecodedCount++] = bytesRead;
-        int headerMemory = decodedMemory - bytesRead - predecodedCount * RECORD_OVERHEAD_BYTES;
+        int headerMemory = decodedMemory - bytesRead - predecodedCount * recordOverhead;
         if (headerMemory > 0) {
             if (predecodedHeaderMemory == null)
                 predecodedHeaderMemory = new int[predecodedBytes.length];
@@ -794,7 +799,7 @@ public class CompletedFetch {
         if (records == 0)
             return 0;
         int headerMemory = predecodedHeaderMemory == null ? 0 : predecodedHeaderMemory[records - 1];
-        return predecodedBytes[records - 1] + records * RECORD_OVERHEAD_BYTES + headerMemory;
+        return predecodedBytes[records - 1] + records * recordOverhead + headerMemory;
     }
 
     /**
@@ -832,7 +837,7 @@ public class CompletedFetch {
      * that its batch was decompressed into, and keep it. The first record that does so counts with the whole array.
      */
     private long memoryOf(Record record) {
-        long memory = record.sizeInBytes() + RECORD_OVERHEAD_BYTES;
+        long memory = record.sizeInBytes() + recordOverhead;
         int headers = record.headers().length;
         if (headers > 0) {
             memory += (long) headers * HEADER_OVERHEAD_BYTES;

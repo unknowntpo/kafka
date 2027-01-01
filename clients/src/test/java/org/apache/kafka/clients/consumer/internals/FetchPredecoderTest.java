@@ -827,6 +827,56 @@ public class FetchPredecoderTest {
         assertEquals(0, limit.reserved());
     }
 
+    @Test
+    public void testTheOverheadOptionCountsForEachRecordOfADeserializerOfTheUser() throws Exception {
+        try (Deserializers<byte[], byte[]> custom = new Deserializers<>(new ByteArrayDeserializer(), new ErrorDeserializer(), null)) {
+            long before = reservedForFiveRecords(custom);
+            assertEquals(before + 5 * (671 - CompletedFetch.RECORD_OVERHEAD_BYTES),
+                    withOverheadOption(() -> reservedForFiveRecords(custom)));
+        }
+    }
+
+    @Test
+    public void testTheOverheadOptionDoesNotCountForBuiltInDeserializers() throws Exception {
+        assertEquals(reservedForFiveRecords(bytes), withOverheadOption(() -> reservedForFiveRecords(bytes)));
+    }
+
+    @Test
+    public void testTakenRecordsGiveTheirOverheadOptionBack() throws Exception {
+        try (Deserializers<byte[], byte[]> custom = new Deserializers<>(new ByteArrayDeserializer(), new ErrorDeserializer(), null)) {
+            DecodedBytesLimit limit = new DecodedBytesLimit(1024 * 1024);
+            CompletedFetch fetch = newFetch(i -> new byte[1000], 1, Compression.NONE);
+            withOverheadOption(() -> {
+                join(start(() -> fetch.predecode(CONFIG, custom, BufferSupplier.create(), limit)));
+                return null;
+            });
+            long fiveRecords = limit.reserved();
+            fetch.fetchRecords(CONFIG, custom, 2);
+            assertEquals(fiveRecords * 3 / 5, limit.reserved(), 10);
+            fetch.fetchRecords(CONFIG, custom, 3);
+            assertEquals(0, limit.reserved());
+        }
+    }
+
+    private static long reservedForFiveRecords(Deserializers<?, ?> deserializers) throws InterruptedException {
+        DecodedBytesLimit limit = new DecodedBytesLimit(1024 * 1024);
+        CompletedFetch fetch = newFetch(i -> new byte[1000], 1, Compression.NONE);
+        join(start(() -> fetch.predecode(CONFIG, deserializers, BufferSupplier.create(), limit)));
+        return limit.reserved();
+    }
+
+    private static <T> T withOverheadOption(Callable<T> callable) throws Exception {
+        String before = System.setProperty("c3x.customRecordOverhead", "671");
+        try {
+            return callable.call();
+        } finally {
+            if (before == null)
+                System.clearProperty("c3x.customRecordOverhead");
+            else
+                System.setProperty("c3x.customRecordOverhead", before);
+        }
+    }
+
     /** The application keeps the first page of a fetch. The other records can still be collected. */
     @ParameterizedTest
     @ValueSource(ints = {5, 500})
