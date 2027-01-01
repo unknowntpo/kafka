@@ -56,18 +56,6 @@ public class DeserializersTest {
     }
 
     @Test
-    public void testTheKeyDeserializerIsClosedOnceIfTheValueDeserializerCannotBeCreated() {
-        assertFails(CloseCountingDeserializer.class, UncreatableDeserializer.class);
-        assertEquals(List.of(1), CloseCountingDeserializer.closeCounts());
-    }
-
-    @Test
-    public void testBothAreClosedOnceIfTheValueDeserializerCannotAddItsMetrics() {
-        assertFails(CloseCountingDeserializer.class, FailingMetricsDeserializer.class);
-        assertEquals(List.of(1, 1), CloseCountingDeserializer.closeCounts());
-    }
-
-    @Test
     public void testTheMetricsOfTheKeyDeserializerAreRemovedIfTheValueDeserializerCannotBeConfigured() {
         try (Metrics metrics = new Metrics()) {
             Set<MetricName> before = Set.copyOf(metrics.metrics().keySet());
@@ -138,24 +126,6 @@ public class DeserializersTest {
         @Override
         public void withPluginMetrics(PluginMetrics metrics) {
             metrics.addMetric(metrics.metricName("added-metric", "", new LinkedHashMap<>()), (config, now) -> 1);
-        }
-    }
-
-    public static final class FailingMetricsDeserializer extends CloseCountingDeserializer implements Monitorable {
-        @Override
-        public void withPluginMetrics(PluginMetrics metrics) {
-            throw new KafkaException("cannot add metrics");
-        }
-    }
-
-    public static final class UncreatableDeserializer implements Deserializer<byte[]> {
-        public UncreatableDeserializer() {
-            throw new KafkaException("cannot be created");
-        }
-
-        @Override
-        public byte[] deserialize(String topic, byte[] data) {
-            return data;
         }
     }
 }

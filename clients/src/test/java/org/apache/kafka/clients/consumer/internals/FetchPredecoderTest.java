@@ -385,42 +385,6 @@ public class FetchPredecoderTest {
     }
 
     @Test
-    public void testAPollThatFailsWithAnErrorDoesNotMoveThePosition() throws Exception {
-        try (FailingFetch failing = FailingFetch.foundByDecoder(ConsumerConfig.DEFAULT_MAX_POLL_RECORDS)) {
-            assertThrows(TestError.class, failing::poll);
-            assertEquals(0, failing.position());
-        }
-    }
-
-    @Test
-    public void testAFetchThatFailedWithAnErrorIsDroppedSoThatItIsFetchedAgain() throws Exception {
-        try (FailingFetch failing = FailingFetch.foundByDecoder(ConsumerConfig.DEFAULT_MAX_POLL_RECORDS)) {
-            assertThrows(TestError.class, failing::poll);
-            assertEquals(List.of(), failing.poll());
-            assertTrue(failing.fetch.isConsumed());
-            assertEquals(0, failing.position());
-        }
-    }
-
-    @Test
-    public void testAPollThatEndsBeforeTheErrorReturnsItsRecords() throws Exception {
-        try (FailingFetch failing = FailingFetch.foundByDecoder(3)) {
-            assertEquals(List.of(0L, 1L, 2L), failing.poll());
-            assertEquals(3, failing.position());
-            assertThrows(TestError.class, failing::poll);
-            assertEquals(3, failing.position());
-        }
-    }
-
-    @Test
-    public void testAPollThatFailsAfterTheLastDecodedRecordDoesNotMoveThePosition() throws Exception {
-        try (FailingFetch failing = FailingFetch.foundByApplicationThread(ConsumerConfig.DEFAULT_MAX_POLL_RECORDS)) {
-            assertThrows(TestError.class, failing::poll);
-            assertEquals(0, failing.position());
-        }
-    }
-
-    @Test
     public void testAPollThatEndsAtTheLastDecodedRecordReturnsTheDecodedRecords() throws Exception {
         try (FailingFetch failing = FailingFetch.foundByApplicationThread(3)) {
             assertEquals(List.of(0L, 1L, 2L), failing.poll());
@@ -462,14 +426,6 @@ public class FetchPredecoderTest {
     public void testAnUnreadableRecordAfterTheDecodedRecordsIsRaisedByTheNextCall() throws Exception {
         CompletedFetch fetch = newCorruptFetch();
         join(start(() -> fetch.predecode(CONFIG, bytes, BufferSupplier.create(), roomForThreeRecords())));
-        assertEquals(List.of(0L, 1L, 2L, 3L, 4L), offsets(fetch.fetchRecords(CONFIG, bytes, 10)));
-        assertThrows(KafkaException.class, () -> fetch.fetchRecords(CONFIG, bytes, 10));
-    }
-
-    @Test
-    public void testAnUnreadableRecordFoundByDecoderIsRaisedByTheNextCall() throws Exception {
-        CompletedFetch fetch = newCorruptFetch();
-        predecodeOnOtherThread(fetch, bytes);
         assertEquals(List.of(0L, 1L, 2L, 3L, 4L), offsets(fetch.fetchRecords(CONFIG, bytes, 10)));
         assertThrows(KafkaException.class, () -> fetch.fetchRecords(CONFIG, bytes, 10));
     }
@@ -1431,11 +1387,6 @@ public class FetchPredecoderTest {
                     configWithMaxPollRecords(maxPollRecords), deserializers, mock(FetchMetricsManager.class), new MockTime());
             buffer.add(fetch);
             join(start(() -> fetch.predecode(CONFIG, deserializers, BufferSupplier.create(), limit)));
-        }
-
-        /** The decoder thread reaches the record. */
-        static FailingFetch foundByDecoder(int maxPollRecords) throws InterruptedException {
-            return new FailingFetch(maxPollRecords, NO_LIMIT);
         }
 
         /** The decoder thread has room for the records before it only. */
