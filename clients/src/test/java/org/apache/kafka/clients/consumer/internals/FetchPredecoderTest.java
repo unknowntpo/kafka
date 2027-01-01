@@ -108,6 +108,8 @@ public class FetchPredecoderTest {
     private static final Duration LONG_POLL = Duration.ofSeconds(60);
     private static final DecodedBytesLimit NO_LIMIT = new DecodedBytesLimit(0);
     private static final List<Long> ALL_OFFSETS = List.of(0L, 1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L);
+    // The ErrorDeserializer cannot read record 3.
+    private static final IntFunction<byte[]> BOOM_AT_THREE = i -> (i == 3 ? "boom" : "value-" + i).getBytes();
     private static final FetchConfig CONFIG = new FetchConfig(
             ConsumerConfig.DEFAULT_FETCH_MIN_BYTES,
             ConsumerConfig.DEFAULT_FETCH_MAX_BYTES,
@@ -355,52 +357,59 @@ public class FetchPredecoderTest {
         }
     }
 
-    /**
-     * An Error thrown on a decoder thread is thrown by fetchRecords() on the application thread, after the records
-     * before it. Without a decoder, the same Error ends the call that reaches it.
-     */
+    /** An Error found by a decoder ends the same call of fetchRecords() as without a decoder. */
     @Test
-    public void testErrorFoundByDecoderIsThrownByTheApplicationThread() throws Exception {
-        IntFunction<byte[]> values = i -> i == 3 ? "boom".getBytes() : ("value-" + i).getBytes();
+    public void testErrorFoundByDecoderIsThrownByTheSameCall() throws Exception {
         try (Deserializers<byte[], byte[]> deserializers =
                      new Deserializers<>(new ByteArrayDeserializer(), new ErrorDeserializer(), null)) {
-            assertEquals(List.of("records [0, 1] next 2", "TestError: boom", "records [4] next 5"),
-                    outcomes(newFetch(values, 1, Compression.lz4().build()), deserializers));
+            List<String> expected = List.of("records [0, 1] next 2", "TestError: boom", "records [4] next 5");
+            assertEquals(expected, outcomes(newFetch(BOOM_AT_THREE, 1, Compression.lz4().build()), deserializers));
 
-            CompletedFetch fetch = newFetch(values, 1, Compression.lz4().build());
+            CompletedFetch fetch = newFetch(BOOM_AT_THREE, 1, Compression.lz4().build());
             predecodeOnOtherThread(fetch, deserializers);
-            assertEquals(List.of("records [0, 1] next 2", "records [2] next 3", "TestError: boom", "records [4] next 5"),
-                    outcomes(fetch, deserializers));
+            assertEquals(expected, outcomes(fetch, deserializers));
         }
     }
 
-    /**
-     * An exception that is not a KafkaException, found by a decoder, is thrown by fetchRecords() after the records
-     * before it, and it is the same exception. The calls after it fail as they do without a decoder.
-     */
+    /** An exception that is not a KafkaException, found by a decoder, ends the same call as without a decoder. */
     @Test
-    public void testOtherExceptionFoundByDecoderIsThrownAfterTheRecordsBeforeIt() throws Exception {
+    public void testOtherExceptionFoundByDecoderIsThrownByTheSameCall() throws Exception {
         IntFunction<byte[]> values = i -> ("value-" + i).getBytes();
         List<String> expected = outcomes(newFetch(values, 2, Compression.lz4().build(), new FailingReleaseBufferSupplier()), bytes);
-        assertEquals("records [0, 1] next 2", expected.get(0));
         assertEquals("records [2, 3] next 4", expected.get(1));
-        // without a decoder, the call that reads offset 4 fails, so offset 4 is not returned
         assertEquals("IllegalStateException: release failed", expected.get(2));
-        assertTrue(expected.get(3).startsWith("KafkaException: Received exception when fetching the next record"), expected.get(3));
 
-        FailingReleaseBufferSupplier supplier = new FailingReleaseBufferSupplier();
         CompletedFetch fetch = newFetch(values, 2, Compression.lz4().build());
-        join(start(() -> fetch.predecode(CONFIG, bytes, supplier, NO_LIMIT)));
-        assertEquals(List.of(0L, 1L), offsets(fetch.fetchRecords(CONFIG, bytes, 2)));
-        assertEquals(List.of(2L, 3L), offsets(fetch.fetchRecords(CONFIG, bytes, 2)));
-        assertEquals(List.of(4L), offsets(fetch.fetchRecords(CONFIG, bytes, 2)));
-        IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> fetch.fetchRecords(CONFIG, bytes, 2));
-        assertSame(supplier.thrown, thrown);
-        // then it fails at the same record, with the same error, as without a decoder
-        List<String> after = outcomes(fetch, bytes);
-        assertFalse(after.isEmpty());
-        for (String outcome : after)
-            assertEquals(expected.get(3), outcome);
+        join(start(() -> fetch.predecode(CONFIG, bytes, new FailingReleaseBufferSupplier(), NO_LIMIT)));
+        assertEquals(expected, outcomes(fetch, bytes));
+    }
+
+    @Test
+    public void testAPollThatFailsWithAnErrorDoesNotMoveThePosition() throws Exception {
+        try (FailingFetch failing = new FailingFetch(ConsumerConfig.DEFAULT_MAX_POLL_RECORDS)) {
+            assertThrows(TestError.class, failing::poll);
+            assertEquals(0, failing.position());
+        }
+    }
+
+    @Test
+    public void testAFetchThatFailedWithAnErrorIsDroppedSoThatItIsFetchedAgain() throws Exception {
+        try (FailingFetch failing = new FailingFetch(ConsumerConfig.DEFAULT_MAX_POLL_RECORDS)) {
+            assertThrows(TestError.class, failing::poll);
+            assertEquals(List.of(), failing.poll());
+            assertTrue(failing.fetch.isConsumed());
+            assertEquals(0, failing.position());
+        }
+    }
+
+    @Test
+    public void testAPollThatEndsBeforeTheErrorReturnsItsRecords() throws Exception {
+        try (FailingFetch failing = new FailingFetch(3)) {
+            assertEquals(List.of(0L, 1L, 2L), failing.poll());
+            assertEquals(3, failing.position());
+            assertThrows(TestError.class, failing::poll);
+            assertEquals(3, failing.position());
+        }
     }
 
     /**
@@ -1287,6 +1296,40 @@ public class FetchPredecoderTest {
             if (Arrays.equals(data, "boom".getBytes()))
                 throw new TestError("boom");
             return data;
+        }
+    }
+
+    /** A consumer with a fetch of five records, of which a decoder thread could not read record 3. */
+    private final class FailingFetch implements AutoCloseable {
+        final CompletedFetch fetch = newFetch(BOOM_AT_THREE, 1, Compression.lz4().build());
+
+        private final Deserializers<byte[], byte[]> deserializers =
+                new Deserializers<>(new ByteArrayDeserializer(), new ErrorDeserializer(), null);
+        private final ConsumerSubscriptionState subscriptions = assignedAtOffsetZero();
+        private final FetchBuffer buffer = new FetchBuffer(new LogContext());
+        private final FetchCollector<byte[], byte[]> collector;
+
+        FailingFetch(int maxPollRecords) throws InterruptedException {
+            FetchConfig config = new FetchConfig(CONFIG.minBytes, CONFIG.maxBytes, CONFIG.maxWaitMs, CONFIG.fetchSize,
+                    maxPollRecords, CONFIG.checkCrcs, CONFIG.clientRackId, CONFIG.isolationLevel);
+            collector = new FetchCollector<>(new LogContext(), mock(ConsumerMetadata.class), subscriptions, config, deserializers,
+                    mock(FetchMetricsManager.class), new MockTime());
+            predecodeOnOtherThread(fetch, deserializers);
+            buffer.add(fetch);
+        }
+
+        List<Long> poll() {
+            return offsets(collector.collectFetch(buffer).records().getOrDefault(TP, List.of()));
+        }
+
+        long position() {
+            return subscriptions.position(TP).offset;
+        }
+
+        @Override
+        public void close() {
+            buffer.close();
+            deserializers.close();
         }
     }
 

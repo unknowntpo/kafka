@@ -701,6 +701,13 @@ public class CompletedFetch {
         if (predecoded != null && !isConsumed) {
             if (maxRecords <= 0)
                 return Collections.emptyList();
+            if (deferredException != null && maxRecords > predecodedCount - predecodedPos) {
+                // The call that reaches the error returns no record, so the records before it must stay unread too.
+                // The caller sees from nextFetchOffset() that it has to fetch them again.
+                dropPredecoded();
+                syncAppView();
+                throwKeptError();
+            }
             List<ConsumerRecord<K, V>> records = takePredecoded(maxRecords);
             int memoryBefore = predecodedMemory(predecodedPos);
             predecodedPos += records.size();
