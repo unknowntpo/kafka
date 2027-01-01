@@ -698,17 +698,11 @@ public class CompletedFetch {
                                                    int maxRecords) {
         if (!takeOwnership())
             return Collections.emptyList();
+        List<ConsumerRecord<K, V>> records = new ArrayList<>();
         if (predecoded != null && !isConsumed) {
             if (maxRecords <= 0)
                 return Collections.emptyList();
-            if (deferredException != null && maxRecords > predecodedCount - predecodedPos) {
-                // The call that reaches the error returns no record, so the records before it must stay unread too.
-                // The caller sees from nextFetchOffset() that it has to fetch them again.
-                dropPredecoded();
-                syncAppView();
-                throwKeptError();
-            }
-            List<ConsumerRecord<K, V>> records = takePredecoded(maxRecords);
+            records = takePredecoded(maxRecords);
             int memoryBefore = predecodedMemory(predecodedPos);
             predecodedPos += records.size();
             releaseReservedBytes(predecodedMemory(predecodedPos) - memoryBefore);
@@ -716,15 +710,20 @@ public class CompletedFetch {
                 ConsumerRecord<K, V> last = records.get(records.size() - 1);
                 appNextFetchOffset = last.offset() + 1;
                 appLastEpoch = last.leaderEpoch();
-            } else {
-                dropPredecoded();
-                syncAppView();
+                return records;
             }
-            return records;
+            dropPredecoded();
+            // The next call raises the error of a corrupt record. Any other error ends this call, see below.
+            if (records.size() == maxRecords || (corruptLastRecord && deferredException == null)) {
+                syncAppView();
+                return records;
+            }
         }
+        // This call goes on where the decoder stopped. If it fails, the caller has not seen the records above, and
+        // fetches them again.
         int bytesBefore = bytesRead;
         try {
-            return decode(fetchConfig, deserializers, decompressionBufferSupplier, maxRecords, false, new ArrayList<>());
+            return decode(fetchConfig, deserializers, decompressionBufferSupplier, maxRecords - records.size(), false, records);
         } finally {
             if (stats != null)
                 stats.applicationDecodedBytes.addAndGet(bytesRead - bytesBefore);

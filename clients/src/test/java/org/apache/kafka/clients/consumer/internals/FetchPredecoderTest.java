@@ -386,7 +386,7 @@ public class FetchPredecoderTest {
 
     @Test
     public void testAPollThatFailsWithAnErrorDoesNotMoveThePosition() throws Exception {
-        try (FailingFetch failing = new FailingFetch(ConsumerConfig.DEFAULT_MAX_POLL_RECORDS)) {
+        try (FailingFetch failing = FailingFetch.foundByDecoder(ConsumerConfig.DEFAULT_MAX_POLL_RECORDS)) {
             assertThrows(TestError.class, failing::poll);
             assertEquals(0, failing.position());
         }
@@ -394,7 +394,7 @@ public class FetchPredecoderTest {
 
     @Test
     public void testAFetchThatFailedWithAnErrorIsDroppedSoThatItIsFetchedAgain() throws Exception {
-        try (FailingFetch failing = new FailingFetch(ConsumerConfig.DEFAULT_MAX_POLL_RECORDS)) {
+        try (FailingFetch failing = FailingFetch.foundByDecoder(ConsumerConfig.DEFAULT_MAX_POLL_RECORDS)) {
             assertThrows(TestError.class, failing::poll);
             assertEquals(List.of(), failing.poll());
             assertTrue(failing.fetch.isConsumed());
@@ -404,12 +404,69 @@ public class FetchPredecoderTest {
 
     @Test
     public void testAPollThatEndsBeforeTheErrorReturnsItsRecords() throws Exception {
-        try (FailingFetch failing = new FailingFetch(3)) {
+        try (FailingFetch failing = FailingFetch.foundByDecoder(3)) {
             assertEquals(List.of(0L, 1L, 2L), failing.poll());
             assertEquals(3, failing.position());
             assertThrows(TestError.class, failing::poll);
             assertEquals(3, failing.position());
         }
+    }
+
+    @Test
+    public void testAPollThatFailsAfterTheLastDecodedRecordDoesNotMoveThePosition() throws Exception {
+        try (FailingFetch failing = FailingFetch.foundByApplicationThread(ConsumerConfig.DEFAULT_MAX_POLL_RECORDS)) {
+            assertThrows(TestError.class, failing::poll);
+            assertEquals(0, failing.position());
+        }
+    }
+
+    @Test
+    public void testAPollThatEndsAtTheLastDecodedRecordReturnsTheDecodedRecords() throws Exception {
+        try (FailingFetch failing = FailingFetch.foundByApplicationThread(3)) {
+            assertEquals(List.of(0L, 1L, 2L), failing.poll());
+            assertEquals(3, failing.position());
+            assertThrows(TestError.class, failing::poll);
+            assertEquals(3, failing.position());
+        }
+    }
+
+    @Test
+    public void testTheRecordsBeforeAnErrorAreReturnedWhenTheyAreFetchedAgain() throws Exception {
+        try (FailingFetch failing = FailingFetch.foundByApplicationThread(ConsumerConfig.DEFAULT_MAX_POLL_RECORDS)) {
+            assertThrows(TestError.class, failing::poll);
+            failing.buffer.add(newFetch(i -> ("value-" + i).getBytes(), 1, Compression.lz4().build()));
+            assertEquals(List.of(0L, 1L, 2L, 3L, 4L), failing.poll());
+        }
+    }
+
+    /** One call returns the records of the decoder and those after them, which the application thread decodes. */
+    @Test
+    public void testRecordsOfBothThreadsAreTakenTogether() throws Exception {
+        CompletedFetch fetch = newFetch(i -> ("value-" + i).getBytes(), 2, Compression.lz4().build());
+        join(start(() -> fetch.predecode(CONFIG, bytes, BufferSupplier.create(), roomForThreeRecords())));
+        assertEquals(List.of(0L, 1L, 2L, 3L, 4L, 5L, 6L), offsets(fetch.fetchRecords(CONFIG, bytes, 7)));
+        assertEquals(7, fetch.nextFetchOffset());
+    }
+
+    @Test
+    public void testAnUnreadableRecordAfterTheDecodedRecordsIsRaisedByTheNextCall() throws Exception {
+        CompletedFetch fetch = newCorruptFetch();
+        join(start(() -> fetch.predecode(CONFIG, bytes, BufferSupplier.create(), roomForThreeRecords())));
+        assertEquals(List.of(0L, 1L, 2L, 3L, 4L), offsets(fetch.fetchRecords(CONFIG, bytes, 10)));
+        assertThrows(KafkaException.class, () -> fetch.fetchRecords(CONFIG, bytes, 10));
+    }
+
+    @Test
+    public void testAnUnreadableRecordFoundByDecoderIsRaisedByTheNextCall() throws Exception {
+        CompletedFetch fetch = newCorruptFetch();
+        predecodeOnOtherThread(fetch, bytes);
+        assertEquals(List.of(0L, 1L, 2L, 3L, 4L), offsets(fetch.fetchRecords(CONFIG, bytes, 10)));
+        assertThrows(KafkaException.class, () -> fetch.fetchRecords(CONFIG, bytes, 10));
+    }
+
+    // for records with a value as short as "value-0"
+    private static DecodedBytesLimit roomForThreeRecords() {
+        return new DecodedBytesLimit(3 * (CompletedFetch.RECORD_OVERHEAD_BYTES + 25));
     }
 
     /**
@@ -689,7 +746,7 @@ public class FetchPredecoderTest {
     @EnumSource(value = CompressionType.class, names = {"NONE", "LZ4"})
     public void testTheApplicationThreadDecodesTheRecordsThatDoNotFitIntoTheLimit(CompressionType compression) throws Exception {
         IntFunction<byte[]> values = i -> ("value-" + i).getBytes();
-        DecodedBytesLimit roomForSomeRecords = new DecodedBytesLimit(3 * (CompletedFetch.RECORD_OVERHEAD_BYTES + 25));
+        DecodedBytesLimit roomForSomeRecords = roomForThreeRecords();
         CompletedFetch fetch = newFetch(values, 2, Compression.of(compression).build());
         FetchBuffer buffer = new FetchBuffer(new LogContext());
         FetchBufferStats stats = buffer.stats();
@@ -698,16 +755,11 @@ public class FetchPredecoderTest {
         assertEquals(1, stats.decodedLimitCount.get());
         assertEquals(fetch.sizeInBytes + roomForSomeRecords.reserved(), stats.undeliveredBytes.get());
 
-        List<ConsumerRecord<byte[], byte[]>> decodedByDecoder = fetch.fetchRecords(CONFIG, bytes, 100);
-        assertTrue(!decodedByDecoder.isEmpty() && decodedByDecoder.size() < RECORDS_PER_BATCH,
-                decodedByDecoder.size() + " records were decoded by the decoder");
-        assertEquals(0, roomForSomeRecords.reserved());
-        assertEquals(fetch.sizeInBytes, stats.undeliveredBytes.get());
-        assertEquals(0, stats.applicationDecodedBytes.get());
-
-        List<ConsumerRecord<byte[], byte[]>> records = new ArrayList<>(decodedByDecoder);
+        List<ConsumerRecord<byte[], byte[]>> records = new ArrayList<>();
         while (!fetch.isExhausted())
             records.addAll(fetch.fetchRecords(CONFIG, bytes, 3));
+        assertEquals(0, roomForSomeRecords.reserved());
+        assertEquals(fetch.sizeInBytes, stats.undeliveredBytes.get());
         assertEquals(ALL_OFFSETS, offsets(records));
         for (int i = 0; i < records.size(); i++)
             assertArrayEquals(values.apply(i), records.get(i).value());
@@ -927,19 +979,19 @@ public class FetchPredecoderTest {
         buffer.limit(writable.limit());
     }
 
-    private CompletedFetch newFetch(IntFunction<byte[]> values, int batches, Compression compression) {
+    private static CompletedFetch newFetch(IntFunction<byte[]> values, int batches, Compression compression) {
         return newFetch(values, batches, compression, BufferSupplier.create());
     }
 
     /** A fetch whose application thread decompresses with the given supplier. */
-    private CompletedFetch newFetch(IntFunction<byte[]> values, int batches, Compression compression, BufferSupplier supplier) {
+    private static CompletedFetch newFetch(IntFunction<byte[]> values, int batches, Compression compression, BufferSupplier supplier) {
         ByteBuffer buffer = ByteBuffer.allocate(SIZE);
         writeBatches(buffer, compression, batches, values);
         return newFetch(buffer, mock(FetchMetricsAggregator.class), null, supplier);
     }
 
     /** Two batches without compression; the second one fails its CRC check. */
-    private CompletedFetch newCorruptFetch() {
+    private static CompletedFetch newCorruptFetch() {
         ByteBuffer buffer = ByteBuffer.allocate(SIZE);
         writeBatches(buffer, Compression.NONE, 2, i -> ("value-" + i).getBytes());
         // the last byte belongs to the last record of the second batch
@@ -951,16 +1003,16 @@ public class FetchPredecoderTest {
      * A fetch of the records in the buffer. If a lease is given, the fetch is the only part of the response, and
      * the creator of the lease is already done.
      */
-    private CompletedFetch newFetch(ByteBuffer buffer, FetchMetricsAggregator aggregator, ReceiveBufferPool.Lease lease) {
+    private static CompletedFetch newFetch(ByteBuffer buffer, FetchMetricsAggregator aggregator, ReceiveBufferPool.Lease lease) {
         return newFetch(buffer, aggregator, lease, BufferSupplier.create());
     }
 
-    private CompletedFetch newFetch(ByteBuffer buffer, FetchMetricsAggregator aggregator, ReceiveBufferPool.Lease lease,
+    private static CompletedFetch newFetch(ByteBuffer buffer, FetchMetricsAggregator aggregator, ReceiveBufferPool.Lease lease,
                                     BufferSupplier supplier) {
         return newFetch(TP, buffer, aggregator, lease, supplier);
     }
 
-    private CompletedFetch newFetch(TopicPartition partition, ByteBuffer buffer, FetchMetricsAggregator aggregator,
+    private static CompletedFetch newFetch(TopicPartition partition, ByteBuffer buffer, FetchMetricsAggregator aggregator,
                                     ReceiveBufferPool.Lease lease, BufferSupplier supplier) {
         MemoryRecords records = MemoryRecords.readableRecords(buffer.duplicate());
         LogContext logContext = new LogContext();
@@ -1299,23 +1351,38 @@ public class FetchPredecoderTest {
         }
     }
 
-    /** A consumer with a fetch of five records, of which a decoder thread could not read record 3. */
-    private final class FailingFetch implements AutoCloseable {
-        final CompletedFetch fetch = newFetch(BOOM_AT_THREE, 1, Compression.lz4().build());
+    /** A consumer with a fetch of five records. Record 3 raises an Error. */
+    private static final class FailingFetch implements AutoCloseable {
+        final CompletedFetch fetch;
+        final FetchBuffer buffer = new FetchBuffer(new LogContext());
 
         private final Deserializers<byte[], byte[]> deserializers =
                 new Deserializers<>(new ByteArrayDeserializer(), new ErrorDeserializer(), null);
         private final ConsumerSubscriptionState subscriptions = assignedAtOffsetZero();
-        private final FetchBuffer buffer = new FetchBuffer(new LogContext());
         private final FetchCollector<byte[], byte[]> collector;
 
-        FailingFetch(int maxPollRecords) throws InterruptedException {
-            FetchConfig config = new FetchConfig(CONFIG.minBytes, CONFIG.maxBytes, CONFIG.maxWaitMs, CONFIG.fetchSize,
-                    maxPollRecords, CONFIG.checkCrcs, CONFIG.clientRackId, CONFIG.isolationLevel);
-            collector = new FetchCollector<>(new LogContext(), mock(ConsumerMetadata.class), subscriptions, config, deserializers,
-                    mock(FetchMetricsManager.class), new MockTime());
-            predecodeOnOtherThread(fetch, deserializers);
+        private FailingFetch(int maxPollRecords, DecodedBytesLimit limit) throws InterruptedException {
+            fetch = newFetch(BOOM_AT_THREE, 1, Compression.lz4().build());
+            collector = new FetchCollector<>(new LogContext(), mock(ConsumerMetadata.class), subscriptions,
+                    configWithMaxPollRecords(maxPollRecords), deserializers, mock(FetchMetricsManager.class), new MockTime());
             buffer.add(fetch);
+            join(start(() -> fetch.predecode(CONFIG, deserializers, BufferSupplier.create(), limit)));
+        }
+
+        /** The decoder thread reaches the record. */
+        static FailingFetch foundByDecoder(int maxPollRecords) throws InterruptedException {
+            return new FailingFetch(maxPollRecords, NO_LIMIT);
+        }
+
+        /** The decoder thread has room for the records before it only. */
+        static FailingFetch foundByApplicationThread(int maxPollRecords) throws InterruptedException {
+            FailingFetch failing = new FailingFetch(maxPollRecords, roomForThreeRecords());
+            assertEquals(1, failing.stoppedByLimit());
+            return failing;
+        }
+
+        private long stoppedByLimit() {
+            return buffer.stats().decodedLimitCount.get();
         }
 
         List<Long> poll() {
