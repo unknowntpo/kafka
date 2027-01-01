@@ -18,8 +18,10 @@ package org.apache.kafka.clients.consumer.internals;
 
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.ClusterResource;
 import org.apache.kafka.common.ClusterResourceListener;
+import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.compress.Compression;
 import org.apache.kafka.common.errors.RecordDeserializationException;
@@ -96,6 +98,7 @@ public class DeserializerCopiesTest {
         decoderThreadsBefore = System.setProperty(DECODER_THREADS, String.valueOf(THREADS));
         CallerRecordingDeserializer.reset();
         LifecycleRecordingDeserializer.INSTANCES.clear();
+        ThirdCannotBeConfiguredDeserializer.INSTANCES.clear();
         InterruptKeepingDeserializer.reset();
         BlockingDeserializer.reset();
         BlockingCloseDeserializer.reset();
@@ -287,6 +290,21 @@ public class DeserializerCopiesTest {
             BlockingCloseDeserializer.proceed.countDown();
             assertFalse(blocked);
         }
+    }
+
+    // A consumer that fails to start
+
+    @Test
+    public void testAConsumerThatCannotConfigureACopyClosesAllDeserializersOnce() {
+        Map<String, Object> config = Map.of(
+                ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, "localhost:9999",
+                ConsumerConfig.GROUP_PROTOCOL_CONFIG, "consumer",
+                ConsumerConfig.GROUP_ID_CONFIG, "group",
+                ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName(),
+                ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ThirdCannotBeConfiguredDeserializer.class.getName());
+        assertThrows(KafkaException.class, () -> new KafkaConsumer<byte[], byte[]>(config));
+        assertEquals(List.of(1, 1, 1), ThirdCannotBeConfiguredDeserializer.INSTANCES.stream()
+                .map(instance -> instance.closed).collect(Collectors.toList()));
     }
 
     // Nothing writes into the data that a deserializer or the application keeps
@@ -591,6 +609,28 @@ public class DeserializerCopiesTest {
         public void close() {
             closers.add(Thread.currentThread());
             interruptedInClose = Thread.currentThread().isInterrupted();
+        }
+    }
+
+    /** The third instance cannot be configured. */
+    public static final class ThirdCannotBeConfiguredDeserializer extends BytesDeserializerForTest {
+        static final Queue<ThirdCannotBeConfiguredDeserializer> INSTANCES = new ConcurrentLinkedQueue<>();
+
+        volatile int closed;
+
+        public ThirdCannotBeConfiguredDeserializer() {
+            INSTANCES.add(this);
+        }
+
+        @Override
+        public void configure(Map<String, ?> configs, boolean isKey) {
+            if (INSTANCES.size() == 3)
+                throw new KafkaException("cannot be configured");
+        }
+
+        @Override
+        public void close() {
+            closed++;
         }
     }
 
