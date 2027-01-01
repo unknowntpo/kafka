@@ -22,6 +22,9 @@ import org.apache.kafka.common.metrics.Monitorable;
 import org.apache.kafka.common.utils.Utils;
 import org.apache.kafka.common.utils.internals.BufferSupplier;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
@@ -52,6 +55,8 @@ import java.util.stream.Stream;
  * {@code deserialize()} of it, and closes it when the thread ends.
  */
 final class FetchPredecoder<K, V> implements AutoCloseable {
+
+    private static final Logger log = LoggerFactory.getLogger(FetchPredecoder.class);
 
     private final FetchConfig fetchConfig;
     // Shared by the decoder threads. Null if each of them has a copy.
@@ -202,7 +207,8 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
         try {
             executor.awaitTermination(1, TimeUnit.SECONDS);
-            openCopies.await(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+            if (!openCopies.await(deadline - System.nanoTime(), TimeUnit.NANOSECONDS))
+                log.warn("{} decoder threads still use their deserializers, and close them when they end", openCopies.getCount());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
