@@ -58,7 +58,13 @@ public class Plugin<T> implements Supplier<T>, AutoCloseable {
         PluginMetricsImpl pluginMetrics = null;
         if (instance instanceof Monitorable && metrics != null) {
             pluginMetrics = new PluginMetricsImpl(metrics, tagsSupplier.get());
-            ((Monitorable) instance).withPluginMetrics(pluginMetrics);
+            try {
+                ((Monitorable) instance).withPluginMetrics(pluginMetrics);
+            } catch (Throwable t) {
+                // no Plugin is returned that could remove the metrics that were already added
+                Utils.closeQuietly(pluginMetrics, "pluginMetrics");
+                throw t;
+            }
         }
         return new Plugin<>(instance, pluginMetrics);
     }

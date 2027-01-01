@@ -17,6 +17,7 @@
 package org.apache.kafka.common.internals;
 
 import org.apache.kafka.common.KafkaException;
+import org.apache.kafka.common.MetricName;
 import org.apache.kafka.common.metrics.Metrics;
 import org.apache.kafka.common.metrics.Monitorable;
 import org.apache.kafka.common.metrics.PluginMetrics;
@@ -28,6 +29,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -134,6 +136,26 @@ public class PluginTest {
         assertThrows(IllegalStateException.class, () -> pluginMetrics.removeMetric(null));
         assertThrows(IllegalStateException.class, () -> pluginMetrics.addSensor(""));
         assertThrows(IllegalStateException.class, () -> pluginMetrics.removeSensor(""));
+    }
+
+    /** Fails after it has added a metric and a sensor. */
+    static class FailingMonitorablePlugin implements Monitorable {
+        @Override
+        public void withPluginMetrics(PluginMetrics metrics) {
+            metrics.addMetric(metrics.metricName("added-metric", "", new LinkedHashMap<>()), (config, now) -> 1);
+            metrics.addSensor("added-sensor");
+            throw new KafkaException("cannot add more metrics");
+        }
+    }
+
+    @Test
+    public void testMetricsAreRemovedIfThePluginFailsWhileItAddsThem() {
+        try (Metrics metrics = new Metrics()) {
+            Set<MetricName> before = Set.copyOf(metrics.metrics().keySet());
+            assertThrows(KafkaException.class, () -> Plugin.wrapInstance(new FailingMonitorablePlugin(), metrics, CONFIG));
+            assertEquals(before, metrics.metrics().keySet());
+            assertNull(metrics.getSensor("added-sensor"));
+        }
     }
 
     private void checkPlugin(Plugin<SomeMonitorablePlugin> plugin, SomeMonitorablePlugin instance, boolean metricsSet) throws Exception {
