@@ -44,6 +44,7 @@ import org.apache.kafka.common.utils.internals.BufferSupplier;
 import org.apache.kafka.common.utils.internals.LogContext;
 import org.apache.kafka.test.TestUtils;
 
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -316,6 +317,7 @@ public class DeserializerCopiesTest {
     public void testAnInterruptedCloseReportsTheCopiesThatAreStillOpen() throws Exception {
         try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(BlockingCloseDeserializer.class);
              LogCaptureAppender log = LogCaptureAppender.createAndRegister(FetchPredecoder.class)) {
+            log.setClassLogger(FetchPredecoder.class, Level.WARN);
             try {
                 closeInterrupted(consumer.predecoder);
                 assertEquals(List.of(THREADS + " decoder threads still use their deserializers, and close them when they end"),
