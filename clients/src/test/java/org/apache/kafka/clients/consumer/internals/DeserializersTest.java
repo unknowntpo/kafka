@@ -18,6 +18,7 @@ package org.apache.kafka.clients.consumer.internals;
 
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.common.KafkaException;
+import org.apache.kafka.common.MetricName;
 import org.apache.kafka.common.metrics.Metrics;
 import org.apache.kafka.common.metrics.Monitorable;
 import org.apache.kafka.common.metrics.PluginMetrics;
@@ -27,8 +28,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -62,6 +65,16 @@ public class DeserializersTest {
     public void testBothAreClosedOnceIfTheValueDeserializerCannotAddItsMetrics() {
         assertFails(CloseCountingDeserializer.class, FailingMetricsDeserializer.class);
         assertEquals(List.of(1, 1), CloseCountingDeserializer.closeCounts());
+    }
+
+    @Test
+    public void testTheMetricsOfTheKeyDeserializerAreRemovedIfTheValueDeserializerCannotBeConfigured() {
+        try (Metrics metrics = new Metrics()) {
+            Set<MetricName> before = Set.copyOf(metrics.metrics().keySet());
+            assertThrows(KafkaException.class, () -> new Deserializers<>(
+                    config(MetricAddingDeserializer.class, UnconfigurableDeserializer.class), null, null, metrics));
+            assertEquals(before, metrics.metrics().keySet());
+        }
     }
 
     @Test
@@ -118,6 +131,13 @@ public class DeserializersTest {
         @Override
         public void configure(Map<String, ?> configs, boolean isKey) {
             throw new KafkaException("cannot be configured");
+        }
+    }
+
+    public static final class MetricAddingDeserializer extends CloseCountingDeserializer implements Monitorable {
+        @Override
+        public void withPluginMetrics(PluginMetrics metrics) {
+            metrics.addMetric(metrics.metricName("added-metric", "", new LinkedHashMap<>()), (config, now) -> 1);
         }
     }
 

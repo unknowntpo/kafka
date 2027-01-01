@@ -74,23 +74,26 @@ public class Deserializers<K, V> implements AutoCloseable {
     public Deserializers(ConsumerConfig config, Deserializer<K> keyDeserializer, Deserializer<V> valueDeserializer, Metrics metrics) {
         String clientId = config.getString(ConsumerConfig.CLIENT_ID_CONFIG);
         // What this constructor created. Nobody else can close it if the constructor fails.
-        Deserializer<K> createdKey = null;
-        Deserializer<V> createdValue = null;
+        AutoCloseable createdKey = null;
+        AutoCloseable createdValue = null;
 
         try {
             if (keyDeserializer == null) {
-                createdKey = config.getConfiguredInstance(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, Deserializer.class);
-                createdKey.configure(config.originals(Collections.singletonMap(ConsumerConfig.CLIENT_ID_CONFIG, clientId)), true);
-                keyDeserializer = createdKey;
+                keyDeserializer = config.getConfiguredInstance(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, Deserializer.class);
+                createdKey = keyDeserializer;
+                keyDeserializer.configure(config.originals(Collections.singletonMap(ConsumerConfig.CLIENT_ID_CONFIG, clientId)), true);
             } else {
                 config.ignore(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG);
             }
             this.keyDeserializerPlugin = Plugin.wrapInstance(keyDeserializer, metrics, ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG);
+            // the plugin also removes the metrics of the deserializer
+            if (createdKey != null)
+                createdKey = keyDeserializerPlugin;
 
             if (valueDeserializer == null) {
-                createdValue = config.getConfiguredInstance(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, Deserializer.class);
-                createdValue.configure(config.originals(Collections.singletonMap(ConsumerConfig.CLIENT_ID_CONFIG, clientId)), false);
-                valueDeserializer = createdValue;
+                valueDeserializer = config.getConfiguredInstance(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, Deserializer.class);
+                createdValue = valueDeserializer;
+                valueDeserializer.configure(config.originals(Collections.singletonMap(ConsumerConfig.CLIENT_ID_CONFIG, clientId)), false);
             } else {
                 config.ignore(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG);
             }
