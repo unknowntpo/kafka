@@ -499,16 +499,23 @@ public class AsyncKafkaConsumer<K, V> implements ConsumerDelegate<K, V> {
             List<ConsumerInterceptor<K, V>> interceptorList = configuredConsumerInterceptors(config);
             this.interceptors = new ConsumerInterceptors<>(interceptorList, metrics);
             this.deserializers = new Deserializers<>(config, keyDeserializer, valueDeserializer, metrics);
+            FetchConfig fetchConfig = new FetchConfig(config);
+            // This FetchBuffer is shared between the application and network threads.
+            this.fetchBuffer = new FetchBuffer(logContext);
+            this.fetchPredecoder = FetchPredecoder.maybeCreate(config, fetchConfig, deserializers, keyDeserializer,
+                    valueDeserializer, metrics, fetchBuffer.limit().decoded());
+            if (fetchPredecoder != null)
+                fetchBuffer.setAddListener(fetchPredecoder::submit);
             this.subscriptions = createSubscriptionState(config, logContext);
             ClusterResourceListeners clusterResourceListeners = ClientUtils.configureClusterResourceListeners(metrics.reporters(),
                     interceptorList,
-                    Arrays.asList(deserializers.keyDeserializer(), deserializers.valueDeserializer()));
+                    Arrays.asList(deserializers.keyDeserializer(), deserializers.valueDeserializer()),
+                    fetchPredecoder == null ? List.of() : fetchPredecoder.copiedDeserializers());
             this.metadata = metadataFactory.build(config, subscriptions, logContext, clusterResourceListeners);
             ClientUtils.maybeBootstrapMetadataSynchronously(config,
                 config.getList(CommonClientConfigs.BOOTSTRAP_SERVERS_CONFIG), this.metadata);
 
             this.fetchMetricsManager = createFetchMetricsManager(metrics);
-            FetchConfig fetchConfig = new FetchConfig(config);
             this.isolationLevel = fetchConfig.isolationLevel;
 
             ApiVersions apiVersions = new ApiVersions();
@@ -519,12 +526,6 @@ public class AsyncKafkaConsumer<K, V> implements ConsumerDelegate<K, V> {
                 asyncConsumerMetrics
             );
 
-            // This FetchBuffer is shared between the application and network threads.
-            this.fetchBuffer = new FetchBuffer(logContext);
-            this.fetchPredecoder = FetchPredecoder.maybeCreate(fetchConfig, deserializers,
-                    fetchBuffer.limit().decoded());
-            if (fetchPredecoder != null)
-                fetchBuffer.setAddListener(fetchPredecoder::submit);
             this.positionsValidator = new PositionsValidator(logContext, time, subscriptions, metadata);
             final Supplier<NetworkClientDelegate> networkClientDelegateSupplier = NetworkClientDelegate.supplier(time,
                     logContext,
