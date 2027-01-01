@@ -76,7 +76,7 @@ public class DeserializersTest {
 
     private static void assertFails(Class<?> key, Class<?> value) {
         try (Metrics metrics = new Metrics()) {
-            assertThrows(KafkaException.class, () -> new Deserializers<>(config(key, value), metrics));
+            assertThrows(KafkaException.class, () -> new Deserializers<>(config(key, value), null, null, metrics));
         }
     }
 
