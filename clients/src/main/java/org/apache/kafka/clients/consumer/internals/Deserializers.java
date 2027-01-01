@@ -70,19 +70,8 @@ public class Deserializers<K, V> implements AutoCloseable {
                 ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG);
     }
 
-    public Deserializers(ConsumerConfig config, Deserializer<K> keyDeserializer, Deserializer<V> valueDeserializer, Metrics metrics) {
-        this(config, keyDeserializer, valueDeserializer, metrics, null);
-    }
-
-    /**
-     * @param keyDeserializer the deserializer to use, or null to create the one that the configuration names
-     * @param valueDeserializer the same for the values
-     * @param decoder the decoder thread that these are for, which becomes a tag of their metrics, or null if they are for
-     *                the application thread
-     */
     @SuppressWarnings("unchecked")
-    Deserializers(ConsumerConfig config, Deserializer<K> keyDeserializer, Deserializer<V> valueDeserializer, Metrics metrics,
-                  String decoder) {
+    public Deserializers(ConsumerConfig config, Deserializer<K> keyDeserializer, Deserializer<V> valueDeserializer, Metrics metrics) {
         String clientId = config.getString(ConsumerConfig.CLIENT_ID_CONFIG);
 
         if (keyDeserializer == null) {
@@ -91,7 +80,7 @@ public class Deserializers<K, V> implements AutoCloseable {
         } else {
             config.ignore(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG);
         }
-        this.keyDeserializerPlugin = wrap(keyDeserializer, metrics, ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, decoder);
+        this.keyDeserializerPlugin = Plugin.wrapInstance(keyDeserializer, metrics, ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG);
 
         if (valueDeserializer == null) {
             valueDeserializer = config.getConfiguredInstance(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, Deserializer.class);
@@ -99,12 +88,7 @@ public class Deserializers<K, V> implements AutoCloseable {
         } else {
             config.ignore(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG);
         }
-        this.valueDeserializerPlugin = wrap(valueDeserializer, metrics, ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, decoder);
-    }
-
-    private static <T> Plugin<T> wrap(T deserializer, Metrics metrics, String config, String decoder) {
-        return decoder == null ? Plugin.wrapInstance(deserializer, metrics, config)
-                : Plugin.wrapInstance(deserializer, metrics, config, "decoder", decoder);
+        this.valueDeserializerPlugin = Plugin.wrapInstance(valueDeserializer, metrics, ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG);
     }
 
     /**
@@ -112,11 +96,7 @@ public class Deserializers<K, V> implements AutoCloseable {
      *         calls, so records can be decoded for them into buffers that are reused, and on several threads
      */
     public boolean simple() {
-        return isSimple(keyDeserializer()) && isSimple(valueDeserializer());
-    }
-
-    static boolean isSimple(Deserializer<?> deserializer) {
-        return SIMPLE.contains(deserializer.getClass());
+        return SIMPLE.contains(keyDeserializer().getClass()) && SIMPLE.contains(valueDeserializer().getClass());
     }
 
     public Deserializer<K> keyDeserializer() {

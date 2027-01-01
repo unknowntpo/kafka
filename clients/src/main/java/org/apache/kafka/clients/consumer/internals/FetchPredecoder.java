@@ -17,21 +17,24 @@
 package org.apache.kafka.clients.consumer.internals;
 
 import org.apache.kafka.clients.consumer.ConsumerConfig;
-import org.apache.kafka.common.metrics.Metrics;
-import org.apache.kafka.common.serialization.Deserializer;
+import org.apache.kafka.common.ClusterResourceListener;
+import org.apache.kafka.common.metrics.Monitorable;
 import org.apache.kafka.common.utils.Utils;
 import org.apache.kafka.common.utils.internals.BufferSupplier;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 /**
  * Decodes fetch responses before the application asks for them. A {@link CompletedFetch} is handed to a decoder
@@ -44,17 +47,20 @@ import java.util.function.Supplier;
  * that reaches the bound in the middle of a fetch leaves the rest of it to the application thread.
  *
  * <p>All decoder threads share the deserializers of the consumer if these keep no state between calls, see
- * {@link Deserializers#simple()}. Of others, each decoder thread has a copy of its own, so that no copy is called by two
- * threads. Only the configuration can name a class to make copies of. A deserializer that the user passed as an object
- * is called by the application thread only.
+ * {@link Deserializers#simple()}. Of others, each decoder thread can have a copy of its own, which the configuration
+ * names. A copy is created and configured by the thread that creates the consumer. One decoder thread calls
+ * {@code deserialize()} of it, and closes it when the thread ends.
  */
 final class FetchPredecoder<K, V> implements AutoCloseable {
 
     private final FetchConfig fetchConfig;
-    // Gives the deserializers of the calling decoder thread, or null if there are none for it
-    private final Supplier<Deserializers<K, V>> deserializers;
-    // One copy for each decoder thread. Empty if the threads share the deserializers of the consumer.
-    private final List<Deserializers<K, V>> copies;
+    // Shared by the decoder threads. Null if each of them has a copy.
+    private final Deserializers<K, V> deserializers;
+    // The copies that no decoder thread has taken
+    private final Queue<Deserializers<K, V>> freeCopies;
+    private final ThreadLocal<Deserializers<K, V>> ownCopy = new ThreadLocal<>();
+    // Counts the copies that are not closed
+    private final CountDownLatch openCopies;
     // The decompression buffers of all decoder threads. BufferSupplier.create() is not thread-safe.
     private final BufferSupplier bufferSupplier = new SharedBufferSupplier();
     private final ThreadPoolExecutor executor;
@@ -62,87 +68,84 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
 
     FetchPredecoder(FetchConfig fetchConfig, Deserializers<K, V> deserializers, int threads,
                     DecodedBytesLimit decodedBytesLimit) {
-        this(fetchConfig, () -> deserializers, List.of(), threads, decodedBytesLimit);
+        this(fetchConfig, deserializers, List.of(), threads, decodedBytesLimit);
     }
 
-    // Each of the threads takes one of the copies.
-    private FetchPredecoder(FetchConfig fetchConfig, List<Deserializers<K, V>> copies, DecodedBytesLimit decodedBytesLimit) {
-        this(fetchConfig, ThreadLocal.withInitial(new ConcurrentLinkedDeque<>(copies)::poll)::get, copies, copies.size(),
-                decodedBytesLimit);
-    }
-
-    private FetchPredecoder(FetchConfig fetchConfig, Supplier<Deserializers<K, V>> deserializers,
-                            List<Deserializers<K, V>> copies, int threads, DecodedBytesLimit decodedBytesLimit) {
+    private FetchPredecoder(FetchConfig fetchConfig, Deserializers<K, V> deserializers, List<Deserializers<K, V>> copies,
+                            int threads, DecodedBytesLimit decodedBytesLimit) {
         this.fetchConfig = fetchConfig;
         this.deserializers = deserializers;
-        this.copies = copies;
+        this.freeCopies = new ConcurrentLinkedQueue<>(copies);
+        this.openCopies = new CountDownLatch(copies.size());
         this.decodedBytesLimit = decodedBytesLimit;
         AtomicInteger id = new AtomicInteger();
         this.executor = new ThreadPoolExecutor(threads, threads, 1, TimeUnit.SECONDS,
                 new LinkedBlockingQueue<>(), r -> {
-            Thread t = new Thread(r, "consumer-fetch-decoder-" + id.getAndIncrement());
+            Thread t = new Thread(deserializers != null ? r : () -> runWithCopy(r), "consumer-fetch-decoder-" + id.getAndIncrement());
             t.setDaemon(true);
             return t;
-        }, new ThreadPoolExecutor.DiscardPolicy()) {
-            // Called once, when all threads have ended, so no thread uses a copy any more.
-            @Override
-            protected void terminated() {
-                closeAll(copies);
-            }
-        };
+        }, new ThreadPoolExecutor.DiscardPolicy());
         // A thread that has a copy keeps it until the end.
-        this.executor.allowCoreThreadTimeOut(copies.isEmpty());
+        this.executor.allowCoreThreadTimeOut(deserializers != null);
     }
 
     /**
      * @param deserializers the deserializers of the application thread
-     * @param keyDeserializer the object that the user passed, or null if the configuration names the class
-     * @param valueDeserializer the same for the values
+     * @param namedByConfig true if the configuration names both, false if the user passed one of them as an object
      * @return a decoder with {@code min(4, processors / 2)} threads, at least one, or null if the deserializers
      *         may keep state and have no copies, in which case the application thread decodes the records
      */
     static <K, V> FetchPredecoder<K, V> maybeCreate(ConsumerConfig config, FetchConfig fetchConfig,
-                                                    Deserializers<K, V> deserializers,
-                                                    Deserializer<K> keyDeserializer, Deserializer<V> valueDeserializer,
-                                                    Metrics metrics, DecodedBytesLimit decodedBytesLimit) {
+                                                    Deserializers<K, V> deserializers, boolean namedByConfig,
+                                                    DecodedBytesLimit decodedBytesLimit) {
+        boolean simple = deserializers.simple();
+        // Experimental switch: each decoder thread has its own copy of the deserializers.
+        if (!simple && !(namedByConfig && Boolean.getBoolean("c3x.deserializerPerThread") && canHaveCopies(deserializers)))
+            return null;
         // Measurement switch: the number of decoder threads. With 0 the application thread decodes the records.
         int threads = Integer.getInteger("c3x.decoderThreads",
                 Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2)));
         if (threads <= 0)
             return null;
-        if (deserializers.simple())
+        if (simple)
             return new FetchPredecoder<>(fetchConfig, deserializers, threads, decodedBytesLimit);
-        // Experimental switch: each decoder thread has its own copy of the deserializers.
-        if (!Boolean.getBoolean("c3x.deserializerPerThread") || !hasCopies(keyDeserializer) || !hasCopies(valueDeserializer))
-            return null;
         List<Deserializers<K, V>> copies = new ArrayList<>();
         try {
             for (int i = 0; i < threads; i++)
-                copies.add(new Deserializers<>(config, keyDeserializer, valueDeserializer, metrics, String.valueOf(i)));
-        } catch (RuntimeException | Error e) {
-            closeAll(copies);
-            throw e;
+                copies.add(new Deserializers<>(config, null, null, null));
+            return new FetchPredecoder<>(fetchConfig, null, copies, threads, decodedBytesLimit);
+        } catch (Throwable t) {
+            copies.forEach(copy -> Utils.closeQuietly(copy, "deserializers of a decoder thread"));
+            throw t;
         }
-        return new FetchPredecoder<>(fetchConfig, copies, decodedBytesLimit);
     }
 
-    // A new one is created from the configuration, and one that keeps no state can stand for its copies.
-    private static boolean hasCopies(Deserializer<?> passedByUser) {
-        return passedByUser == null || Deserializers.isSimple(passedByUser);
+    private static boolean canHaveCopies(Deserializers<?, ?> deserializers) {
+        return Stream.of(deserializers.keyDeserializer(), deserializers.valueDeserializer()).noneMatch(deserializer ->
+                // called by the network thread
+                deserializer instanceof ClusterResourceListener
+                // sensors with the same name are one sensor, so the copies would count into each other's metrics
+                || deserializer instanceof Monitorable);
     }
 
-    private static void closeAll(List<? extends Deserializers<?, ?>> copies) {
-        copies.forEach(copy -> Utils.closeQuietly(copy, "deserializers of a decoder thread"));
-    }
-
-    /** The deserializers that the decoder threads do not share with the application thread. */
-    List<Deserializer<?>> copiedDeserializers() {
-        List<Deserializer<?>> all = new ArrayList<>();
-        for (Deserializers<K, V> copy : copies) {
-            all.add(copy.keyDeserializer());
-            all.add(copy.valueDeserializer());
+    private void runWithCopy(Runnable worker) {
+        Deserializers<K, V> copy = freeCopies.poll();
+        ownCopy.set(copy);
+        try {
+            worker.run();
+        } finally {
+            if (copy != null)
+                closeCopy(copy);
         }
-        return all;
+    }
+
+    // An interrupt of the calling thread stops the decoding. It must not stop the cleanup of the deserializers.
+    private void closeCopy(Deserializers<K, V> copy) {
+        boolean interrupted = Thread.interrupted();
+        Utils.closeQuietly(copy, "deserializers of a decoder thread");
+        openCopies.countDown();
+        if (interrupted)
+            Thread.currentThread().interrupt();
     }
 
     /**
@@ -168,7 +171,7 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
             Thread.currentThread().interrupt();
             return;
         }
-        Deserializers<K, V> own = deserializers.get();
+        Deserializers<K, V> own = deserializers != null ? deserializers : ownCopy.get();
         // null in a thread that replaces one that died: the application thread decodes this fetch
         if (own != null)
             completedFetch.predecode(fetchConfig, own, bufferSupplier, decodedBytesLimit);
@@ -187,11 +190,19 @@ final class FetchPredecoder<K, V> implements AutoCloseable {
         return executor.getQueue().size();
     }
 
+    /**
+     * Stops the decoder threads and waits at most one second until they have ended and closed their copies. A thread
+     * that needs longer closes its copy later. The calling thread closes the copies that no decoder thread has taken.
+     */
     @Override
     public void close() {
         stop();
+        for (Deserializers<K, V> copy = freeCopies.poll(); copy != null; copy = freeCopies.poll())
+            closeCopy(copy);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
         try {
             executor.awaitTermination(1, TimeUnit.SECONDS);
+            openCopies.await(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }

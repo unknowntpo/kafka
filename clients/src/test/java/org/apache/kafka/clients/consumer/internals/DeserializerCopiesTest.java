@@ -18,15 +18,15 @@ package org.apache.kafka.clients.consumer.internals;
 
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
-import org.apache.kafka.common.KafkaException;
-import org.apache.kafka.common.MetricName;
+import org.apache.kafka.common.ClusterResource;
+import org.apache.kafka.common.ClusterResourceListener;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.compress.Compression;
 import org.apache.kafka.common.errors.RecordDeserializationException;
 import org.apache.kafka.common.header.Header;
+import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.header.internals.RecordHeader;
 import org.apache.kafka.common.message.FetchResponseData;
-import org.apache.kafka.common.metrics.Metrics;
 import org.apache.kafka.common.metrics.Monitorable;
 import org.apache.kafka.common.metrics.PluginMetrics;
 import org.apache.kafka.common.record.TimestampType;
@@ -36,6 +36,7 @@ import org.apache.kafka.common.record.internal.MemoryRecordsBuilder;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.ByteBufferDeserializer;
 import org.apache.kafka.common.serialization.Deserializer;
+import org.apache.kafka.common.utils.MockTime;
 import org.apache.kafka.common.utils.internals.BufferSupplier;
 import org.apache.kafka.common.utils.internals.LogContext;
 import org.apache.kafka.test.TestUtils;
@@ -47,51 +48,75 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
-import java.util.LinkedHashMap;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
 /** Tests of decoder threads that each have a copy of the deserializers that the configuration names. */
 public class DeserializerCopiesTest {
     private static final TopicPartition TP = new TopicPartition("topic", 0);
     private static final int SIZE = 512 * 1024;
-    private static final int RECORDS = 5;
+    private static final int RECORDS_PER_BATCH = 5;
+    private static final int RECORDS = 2 * RECORDS_PER_BATCH;
     private static final int THREADS = 2;
     private static final long WAIT_MS = 30_000;
+    private static final String PER_THREAD = "c3x.deserializerPerThread";
+    private static final String DECODER_THREADS = "c3x.decoderThreads";
     private static final FetchConfig FETCH_CONFIG = new FetchConfig(config(ByteArrayDeserializer.class));
 
-    private final Metrics metrics = new Metrics();
     private final ReceiveBufferPool pool = new ReceiveBufferPool(64 * 1024 * 1024);
+    private String perThreadBefore;
+    private String decoderThreadsBefore;
 
     @BeforeEach
     public void setUp() {
-        System.setProperty("c3x.deserializerPerThread", "true");
-        System.setProperty("c3x.decoderThreads", String.valueOf(THREADS));
+        perThreadBefore = System.setProperty(PER_THREAD, "true");
+        decoderThreadsBefore = System.setProperty(DECODER_THREADS, String.valueOf(THREADS));
         CallerRecordingDeserializer.reset();
-        LifecycleCountingDeserializer.reset();
+        LifecycleRecordingDeserializer.INSTANCES.clear();
+        InterruptKeepingDeserializer.reset();
         BlockingDeserializer.reset();
+        BlockingCloseDeserializer.reset();
+        HeaderKeepingDeserializer.HEADERS.clear();
     }
 
     @AfterEach
     public void tearDown() {
-        System.clearProperty("c3x.deserializerPerThread");
-        System.clearProperty("c3x.decoderThreads");
-        metrics.close();
+        restore(PER_THREAD, perThreadBefore);
+        restore(DECODER_THREADS, decoderThreadsBefore);
+        pool.close();
     }
+
+    private static void restore(String property, String before) {
+        if (before == null)
+            System.clearProperty(property);
+        else
+            System.setProperty(property, before);
+    }
+
+    // Which deserializers have copies
 
     @Test
     public void testEachDecoderThreadCallsACopyOfItsOwn() throws Exception {
@@ -100,27 +125,93 @@ public class DeserializerCopiesTest {
             CompletedFetch second = newFetch(CompressionType.LZ4);
             consumer.predecoder.submit(first);
             consumer.predecoder.submit(second);
-            consumer.awaitRecords(first);
-            consumer.awaitRecords(second);
+            consumer.takeAll(first);
+            consumer.takeAll(second);
 
-            assertEquals(THREADS, CallerRecordingDeserializer.CALLERS.size());
-            CallerRecordingDeserializer.CALLERS.values().forEach(threads -> assertEquals(1, threads.size()));
+            List<Set<Thread>> callers = CallerRecordingDeserializer.INSTANCES.stream().map(instance -> instance.callers)
+                    .filter(threads -> !threads.isEmpty()).collect(Collectors.toList());
+            assertEquals(List.of(1, 1), callers.stream().map(Set::size).collect(Collectors.toList()));
+            assertTrue(Collections.disjoint(callers.get(0), callers.get(1)));
         }
     }
 
     @Test
-    public void testEachCopyIsConfigured() {
-        try (ConsumerParts<byte[]> ignored = new ConsumerParts<>(LifecycleCountingDeserializer.class)) {
-            assertEquals(1 + THREADS, LifecycleCountingDeserializer.CONFIGURED.get());
+    public void testEachCopyIsConfiguredOnce() {
+        try (ConsumerParts<byte[]> ignored = new ConsumerParts<>(LifecycleRecordingDeserializer.class)) {
+            assertEquals(List.of(1, 1, 1), LifecycleRecordingDeserializer.INSTANCES.stream()
+                    .map(instance -> instance.configured).collect(Collectors.toList()));
         }
     }
 
     @Test
-    public void testCloseClosesEachCopyOnce() {
-        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(LifecycleCountingDeserializer.class)) {
+    public void testWithoutTheSwitchThereAreNoCopies() {
+        System.clearProperty(PER_THREAD);
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(LifecycleRecordingDeserializer.class)) {
+            assertNull(consumer.predecoder);
+        }
+    }
+
+    @Test
+    public void testAValueDeserializerThatTheUserPassedHasNoCopies() {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(config(ByteArrayDeserializer.class), null,
+                new LifecycleRecordingDeserializer())) {
+            assertNull(consumer.predecoder);
+        }
+    }
+
+    @Test
+    public void testThereAreNoCopiesIfTheUserPassedTheKeyDeserializer() {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(config(LifecycleRecordingDeserializer.class),
+                new ByteArrayDeserializer(), null)) {
+            assertNull(consumer.predecoder);
+        }
+    }
+
+    @Test
+    public void testADeserializerThatListensToClusterUpdatesHasNoCopies() {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(ClusterListeningDeserializer.class)) {
+            assertNull(consumer.predecoder);
+        }
+    }
+
+    @Test
+    public void testADeserializerThatAddsMetricsHasNoCopies() {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(MetricAddingDeserializer.class)) {
+            assertNull(consumer.predecoder);
+        }
+    }
+
+    // When and where a copy is closed
+
+    @Test
+    public void testStopClosesNoCopyOnTheCallingThread() {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(LifecycleRecordingDeserializer.class)) {
             consumer.predecoder.stop();
+            assertEquals(List.of(), LifecycleRecordingDeserializer.closers());
+        }
+    }
+
+    @Test
+    public void testCloseClosesEachUnusedCopyOnce() {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(LifecycleRecordingDeserializer.class)) {
             consumer.predecoder.close();
-            assertEquals(THREADS, LifecycleCountingDeserializer.CLOSED.get());
+            consumer.predecoder.close();
+            assertEquals(List.of(0, 1, 1), LifecycleRecordingDeserializer.closeCounts());
+        }
+    }
+
+    @Test
+    public void testAUsedCopyIsClosedOnceByTheThreadThatUsedIt() throws Exception {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(LifecycleRecordingDeserializer.class)) {
+            CompletedFetch fetch = newFetch(CompressionType.LZ4);
+            consumer.predecoder.submit(fetch);
+            consumer.takeAll(fetch);
+            consumer.predecoder.close();
+
+            LifecycleRecordingDeserializer used = LifecycleRecordingDeserializer.INSTANCES.stream()
+                    .filter(instance -> instance.caller != null).findFirst().orElseThrow();
+            assertNotSame(Thread.currentThread(), used.caller);
+            assertEquals(List.of(used.caller), used.closers);
         }
     }
 
@@ -128,57 +219,105 @@ public class DeserializerCopiesTest {
     public void testACopyInUseIsClosedAfterItsCallHasEnded() throws Exception {
         try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(BlockingDeserializer.class)) {
             consumer.predecoder.submit(newFetch(CompressionType.LZ4));
-            BlockingDeserializer.called.await(WAIT_MS, TimeUnit.MILLISECONDS);
+            await(BlockingDeserializer.called);
             consumer.predecoder.close();
-            assertEquals(0, BlockingDeserializer.CLOSED.get());
+            assertEquals(1, BlockingDeserializer.closed.getCount());
 
             BlockingDeserializer.proceed.countDown();
-            TestUtils.waitForCondition(() -> BlockingDeserializer.CLOSED.get() == THREADS, WAIT_MS, "the copies should be closed");
+            await(BlockingDeserializer.closed);
         }
     }
 
     @Test
-    public void testAFailedConfigureClosesTheCopiesBeforeIt() {
-        // the one of the application thread and one copy can be configured
-        LifecycleCountingDeserializer.configurable = 2;
-        assertThrows(KafkaException.class, () -> new ConsumerParts<>(LifecycleCountingDeserializer.class));
-        assertEquals(1, LifecycleCountingDeserializer.CLOSED.get());
-    }
-
-    @Test
-    public void testADeserializerThatTheUserPassedHasNoCopies() {
-        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(new LifecycleCountingDeserializer())) {
-            assertNull(consumer.predecoder);
+    public void testTheInterruptThatStopsADecoderThreadDoesNotReachCloseOfItsCopy() throws Exception {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(InterruptKeepingDeserializer.class)) {
+            consumer.predecoder.submit(newFetch(CompressionType.LZ4));
+            await(InterruptKeepingDeserializer.called);
+            consumer.predecoder.close();
+            await(InterruptKeepingDeserializer.closed);
+            assertTrue(InterruptKeepingDeserializer.interruptedInCall);
+            assertFalse(InterruptKeepingDeserializer.interruptedInClose);
         }
     }
 
     @Test
-    public void testWithoutTheSwitchThereAreNoCopies() {
-        System.clearProperty("c3x.deserializerPerThread");
-        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(LifecycleCountingDeserializer.class)) {
-            assertNull(consumer.predecoder);
+    public void testAnInterruptOfTheCallerDoesNotReachCloseOfAnUnusedCopy() {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(LifecycleRecordingDeserializer.class)) {
+            closeInterrupted(consumer.predecoder);
+            assertEquals(List.of(false, false), LifecycleRecordingDeserializer.INSTANCES.stream()
+                    .filter(instance -> !instance.closers.isEmpty())
+                    .map(instance -> instance.interruptedInClose).collect(Collectors.toList()));
         }
     }
 
     @Test
-    public void testTheMetricsOfACopyHaveTheDecoderAsATag() {
-        try (ConsumerParts<byte[]> ignored = new ConsumerParts<>(MetricAddingDeserializer.class)) {
-            assertEquals(Arrays.asList("0", "1", null), metrics.metrics().keySet().stream()
-                    .filter(name -> name.name().equals(MetricAddingDeserializer.METRIC))
-                    .map(name -> name.tags().get("decoder"))
-                    .sorted(Comparator.nullsLast(Comparator.naturalOrder()))
-                    .collect(Collectors.toList()));
+    public void testCloseKeepsTheInterruptOfTheCaller() {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(LifecycleRecordingDeserializer.class)) {
+            assertTrue(closeInterrupted(consumer.predecoder));
         }
     }
 
-    /** The values are buffers that the application keeps. */
+    /** @return whether the calling thread is still interrupted after close() */
+    private static boolean closeInterrupted(FetchPredecoder<?, ?> predecoder) {
+        Thread.currentThread().interrupt();
+        try {
+            predecoder.close();
+        } finally {
+            // also clears it for the next test
+            if (!Thread.interrupted())
+                return false;
+        }
+        return true;
+    }
+
+    @Test
+    public void testACopyThatBlocksInCloseDoesNotBlockTheConsumer() throws Exception {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(BlockingCloseDeserializer.class)) {
+            CompletedFetch fetch = newFetch(CompressionType.LZ4);
+            consumer.predecoder.submit(fetch);
+            consumer.takeAll(fetch);
+            consumer.predecoder.stop();
+            await(BlockingCloseDeserializer.closing);
+
+            Thread closer = new Thread(consumer.predecoder::close);
+            closer.setDaemon(true);
+            closer.start();
+            closer.join(WAIT_MS);
+            boolean blocked = closer.isAlive();
+            BlockingCloseDeserializer.proceed.countDown();
+            assertFalse(blocked);
+        }
+    }
+
+    // Nothing writes into the data that a deserializer or the application keeps
+
+    /** Without this, the tests below would not overwrite the response of a decoder that gives it back too early. */
+    @ParameterizedTest
+    @EnumSource(value = CompressionType.class, names = {"NONE", "LZ4"})
+    public void testTheResponseIsUsedAgainAfterDeserializersThatCopy(CompressionType compression) throws Exception {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(ByteArrayDeserializer.class)) {
+            ByteBuffer response = pool.tryAllocate(SIZE);
+            consumer.decodeAndDrain(response, compression, false);
+            assertSame(response.array(), pool.tryAllocate(SIZE).array());
+        }
+    }
+
+    @Test
+    public void testAnUncompressedResponseIsNotUsedAgainAfterADeserializerThatKeepsItsBuffer() throws Exception {
+        try (ConsumerParts<ByteBuffer> consumer = new ConsumerParts<>(ByteBufferDeserializer.class)) {
+            ByteBuffer response = pool.tryAllocate(SIZE);
+            consumer.decodeAndDrain(response, CompressionType.NONE, false);
+            assertNotSame(response.array(), pool.tryAllocate(SIZE).array());
+        }
+    }
+
     @ParameterizedTest
     @EnumSource(value = CompressionType.class, names = {"NONE", "LZ4"})
     public void testNothingWritesIntoAValueThatKeepsItsBuffer(CompressionType compression) throws Exception {
         try (ConsumerParts<ByteBuffer> consumer = new ConsumerParts<>(ByteBufferDeserializer.class)) {
             List<ConsumerRecord<byte[], ByteBuffer>> records = consumer.decodeAndOverwriteTheResponse(compression);
-            for (int i = 0; i < RECORDS; i++)
-                assertEquals(ByteBuffer.wrap(value(i)), records.get(i).value());
+            assertEquals(IntStream.range(0, RECORDS).mapToObj(i -> ByteBuffer.wrap(value(i))).collect(Collectors.toList()),
+                    records.stream().map(ConsumerRecord::value).collect(Collectors.toList()));
         }
     }
 
@@ -192,15 +331,53 @@ public class DeserializerCopiesTest {
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(value = CompressionType.class, names = {"NONE", "LZ4"})
+    public void testNothingWritesIntoAHeaderThatTheDeserializerKeeps(CompressionType compression) throws Exception {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(HeaderKeepingDeserializer.class)) {
+            consumer.decodeAndOverwriteTheResponse(compression);
+            List<Header> kept = new ArrayList<>(HeaderKeepingDeserializer.HEADERS);
+            assertEquals(RECORDS, kept.size());
+            for (int i = 0; i < RECORDS; i++)
+                assertArrayEquals(value(i), kept.get(i).value());
+        }
+    }
+
+    // What poll() returns if the copy and the deserializer of the application thread do not agree
+
     @Test
-    public void testAFailedRecordIsRaisedAfterTheRecordsBeforeIt() throws Exception {
+    public void testARecordThatOnlyTheCopyCannotReadIsReturned() throws Exception {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(FailingOnDecoderThreadDeserializer.class)) {
+            consumer.predecode(newFetch(CompressionType.LZ4));
+            assertEquals(List.of(0L, 1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L), consumer.pollOffsets());
+        }
+    }
+
+    @Test
+    public void testARecordThatNobodyCanReadIsRaisedAfterTheRecordsBeforeIt() throws Exception {
         try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(FailingAtRecordThreeDeserializer.class)) {
+            consumer.predecode(newFetch(CompressionType.LZ4));
+            assertEquals(List.of(0L, 1L, 2L), consumer.pollOffsets());
+            assertEquals(3, assertThrows(RecordDeserializationException.class, consumer::pollOffsets).offset());
+        }
+    }
+
+    @Test
+    public void testARecordThatOnlyTheCopyCanReadIsReturned() throws Exception {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(FailingOnApplicationThreadDeserializer.class)) {
+            consumer.predecode(newFetch(CompressionType.LZ4));
+            assertEquals(List.of(0L, 1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L), consumer.pollOffsets());
+        }
+    }
+
+    @Test
+    public void testAfterAPauseThatDropsTheDecodedRecordsTheApplicationThreadReadsThemAgain() throws Exception {
+        try (ConsumerParts<byte[]> consumer = new ConsumerParts<>(FailingOnApplicationThreadDeserializer.class)) {
             CompletedFetch fetch = newFetch(CompressionType.LZ4);
-            consumer.predecoder.submit(fetch);
-            assertEquals(3, consumer.awaitRecords(fetch).size());
-            RecordDeserializationException e = assertThrows(RecordDeserializationException.class,
-                    () -> fetch.fetchRecords(FETCH_CONFIG, consumer.deserializers, RECORDS));
-            assertEquals(3, e.offset());
+            consumer.predecode(fetch);
+            fetch.setAside(true);
+            assertEquals(List.of(0L, 1L, 2L), consumer.pollOffsets());
+            assertEquals(3, assertThrows(RecordDeserializationException.class, consumer::pollOffsets).offset());
         }
     }
 
@@ -212,69 +389,127 @@ public class DeserializerCopiesTest {
     }
 
     private static byte[] value(int i) {
-        return ("value-" + i).getBytes();
+        return ("value-" + i).getBytes(StandardCharsets.UTF_8);
     }
 
-    private CompletedFetch newFetch(CompressionType compression) {
-        return newFetch(ByteBuffer.allocate(SIZE), compression);
+    private static boolean isRecordThree(byte[] data) {
+        return Arrays.equals(data, value(3));
     }
 
-    /** One batch of {@link #RECORDS} records, each with a header that has the same bytes as the value. */
-    private CompletedFetch newFetch(ByteBuffer buffer, CompressionType compression) {
+    private static boolean onDecoderThread() {
+        return Thread.currentThread().getName().startsWith("consumer-fetch-decoder-");
+    }
+
+    private static CompletedFetch newFetch(CompressionType compression) {
+        return newFetch(ByteBuffer.allocate(SIZE), compression, true);
+    }
+
+    /** Two batches. Each record can have a header that has the same bytes as the value. */
+    private static CompletedFetch newFetch(ByteBuffer buffer, CompressionType compression, boolean withHeaders) {
         ByteBuffer writable = buffer.duplicate();
-        try (MemoryRecordsBuilder builder = MemoryRecords.builder(writable, Compression.of(compression).build(),
-                TimestampType.CREATE_TIME, 0)) {
-            for (int i = 0; i < RECORDS; i++)
-                builder.append(i, null, value(i), new Header[] {new RecordHeader("header", value(i))});
-            builder.build();
+        for (int first = 0; first < RECORDS; first += RECORDS_PER_BATCH) {
+            try (MemoryRecordsBuilder builder = MemoryRecords.builder(writable, Compression.of(compression).build(),
+                    TimestampType.CREATE_TIME, first)) {
+                for (int i = first; i < first + RECORDS_PER_BATCH; i++)
+                    builder.append(i, null, value(i),
+                            withHeaders ? new Header[] {new RecordHeader("header", value(i))} : new Header[0]);
+                builder.build();
+            }
         }
         writable.flip();
-        buffer.limit(writable.limit());
         LogContext logContext = new LogContext();
-        ConsumerSubscriptionState subscriptions = new ConsumerSubscriptionState(logContext, AutoOffsetResetStrategy.NONE);
-        subscriptions.assignFromUser(Set.of(TP));
-        return new CompletedFetch(logContext.logger(CompletedFetch.class), subscriptions, BufferSupplier.create(), TP,
+        return new CompletedFetch(logContext.logger(CompletedFetch.class), assignedAtOffsetZero(), BufferSupplier.create(), TP,
                 new FetchResponseData.PartitionData().setPartitionIndex(TP.partition())
-                        .setRecords(MemoryRecords.readableRecords(buffer.duplicate())),
+                        .setRecords(MemoryRecords.readableRecords(writable)),
                 mock(FetchMetricsAggregator.class), 0L);
+    }
+
+    private static ConsumerSubscriptionState assignedAtOffsetZero() {
+        ConsumerSubscriptionState subscriptions = new ConsumerSubscriptionState(new LogContext(), AutoOffsetResetStrategy.NONE);
+        subscriptions.assignFromUser(Set.of(TP));
+        subscriptions.seek(TP, 0);
+        return subscriptions;
+    }
+
+    private static void await(CountDownLatch latch) throws InterruptedException {
+        assertTrue(latch.await(WAIT_MS, TimeUnit.MILLISECONDS));
+    }
+
+    private static void awaitUninterruptibly(CountDownLatch latch) {
+        boolean done = false;
+        while (!done) {
+            try {
+                done = latch.await(WAIT_MS, TimeUnit.MILLISECONDS);
+                if (!done)
+                    throw new IllegalStateException("the test did not go on");
+            } catch (InterruptedException e) {
+                // wait again
+            }
+        }
     }
 
     /** The parts of a consumer that know the deserializers. */
     private final class ConsumerParts<V> implements AutoCloseable {
         final Deserializers<byte[], V> deserializers;
         final FetchPredecoder<byte[], V> predecoder;
+        private final FetchBuffer buffer = new FetchBuffer(new LogContext());
+        private final FetchCollector<byte[], V> collector;
 
         ConsumerParts(Class<? extends Deserializer<V>> named) {
-            this(config(named), null);
+            this(config(named), null, null);
         }
 
-        ConsumerParts(Deserializer<V> passed) {
-            this(config(ByteArrayDeserializer.class), passed);
+        ConsumerParts(ConsumerConfig config, Deserializer<byte[]> passedKey, Deserializer<V> passedValue) {
+            deserializers = new Deserializers<>(config, passedKey, passedValue, null);
+            predecoder = FetchPredecoder.maybeCreate(config, FETCH_CONFIG, deserializers,
+                    passedKey == null && passedValue == null, new DecodedBytesLimit(1024 * 1024));
+            collector = new FetchCollector<>(new LogContext(), mock(ConsumerMetadata.class), assignedAtOffsetZero(), FETCH_CONFIG,
+                    deserializers, mock(FetchMetricsManager.class), new MockTime());
         }
 
-        private ConsumerParts(ConsumerConfig config, Deserializer<V> passed) {
-            deserializers = new Deserializers<>(config, null, passed, metrics);
-            predecoder = FetchPredecoder.maybeCreate(config, FETCH_CONFIG, deserializers, null, passed, metrics,
-                    new DecodedBytesLimit(1024 * 1024));
-        }
-
-        /** Waits until a decoder thread has taken the fetch and is done with it. */
-        List<ConsumerRecord<byte[], V>> awaitRecords(CompletedFetch fetch) throws InterruptedException {
+        /** Returns when a decoder thread has decoded the fetch. */
+        void predecode(CompletedFetch fetch) throws InterruptedException {
+            assertNotNull(predecoder);
+            predecoder.submit(fetch);
             TestUtils.waitForCondition(() -> !fetch.isWaitingForDecoder(), WAIT_MS, "a decoder thread should take the fetch");
             CountDownLatch done = new CountDownLatch(1);
             if (!fetch.takeOwnershipOrNotify(done::countDown))
-                done.await(WAIT_MS, TimeUnit.MILLISECONDS);
-            return fetch.fetchRecords(FETCH_CONFIG, deserializers, RECORDS);
+                await(done);
+            buffer.add(fetch);
+        }
+
+        List<Long> pollOffsets() {
+            return collector.collectFetch(buffer).records().getOrDefault(TP, List.of()).stream()
+                    .map(ConsumerRecord::offset).collect(Collectors.toList());
+        }
+
+        /** Waits for the decoder thread that has the fetch. */
+        List<ConsumerRecord<byte[], V>> takeAll(CompletedFetch fetch) throws InterruptedException {
+            TestUtils.waitForCondition(() -> !fetch.isWaitingForDecoder(), WAIT_MS, "a decoder thread should take the fetch");
+            CountDownLatch done = new CountDownLatch(1);
+            if (!fetch.takeOwnershipOrNotify(done::countDown))
+                await(done);
+            List<ConsumerRecord<byte[], V>> records = fetch.fetchRecords(FETCH_CONFIG, deserializers, RECORDS);
+            assertEquals(RECORDS, records.size());
+            assertTrue(fetch.isExhausted());
+            return records;
+        }
+
+        /** Reads the response to its end, as the consumer does with the only partition of a response. */
+        List<ConsumerRecord<byte[], V>> decodeAndDrain(ByteBuffer response, CompressionType compression, boolean withHeaders)
+                throws InterruptedException {
+            CompletedFetch fetch = newFetch(response, compression, withHeaders);
+            ReceiveBufferPool.Lease lease = new ReceiveBufferPool.Lease(pool);
+            fetch.receiveLease(lease, response);
+            lease.release();
+            predecoder.submit(fetch);
+            List<ConsumerRecord<byte[], V>> records = takeAll(fetch);
+            fetch.drain();
+            return records;
         }
 
         List<ConsumerRecord<byte[], V>> decodeAndOverwriteTheResponse(CompressionType compression) throws InterruptedException {
-            ByteBuffer response = pool.tryAllocate(SIZE);
-            CompletedFetch fetch = newFetch(response, compression);
-            ReceiveBufferPool.Lease lease = new ReceiveBufferPool.Lease(pool);
-            fetch.receiveLease(lease, response);
-            predecoder.submit(fetch);
-            List<ConsumerRecord<byte[], V>> records = awaitRecords(fetch);
-            fetch.drain();
+            List<ConsumerRecord<byte[], V>> records = decodeAndDrain(pool.tryAllocate(SIZE), compression, true);
             Arrays.fill(pool.tryAllocate(SIZE).array(), (byte) 0x7F);
             return records;
         }
@@ -287,95 +522,191 @@ public class DeserializerCopiesTest {
         }
     }
 
+    private abstract static class BytesDeserializerForTest implements Deserializer<byte[]> {
+        @Override
+        public byte[] deserialize(String topic, byte[] data) {
+            return data;
+        }
+    }
+
     /** Records which threads call each instance. The first call of an instance waits until another one is called too. */
     public static final class CallerRecordingDeserializer implements Deserializer<byte[]> {
-        static final Map<CallerRecordingDeserializer, Set<Thread>> CALLERS = new ConcurrentHashMap<>();
+        static final Queue<CallerRecordingDeserializer> INSTANCES = new ConcurrentLinkedQueue<>();
         static volatile CountDownLatch allCalled;
 
+        final Set<Thread> callers = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+
+        public CallerRecordingDeserializer() {
+            INSTANCES.add(this);
+        }
+
         static void reset() {
-            CALLERS.clear();
+            INSTANCES.clear();
             allCalled = new CountDownLatch(THREADS);
         }
 
         @Override
         public byte[] deserialize(String topic, byte[] data) {
-            Set<Thread> threads = CALLERS.computeIfAbsent(this, instance -> {
+            if (callers.isEmpty())
                 allCalled.countDown();
-                return ConcurrentHashMap.newKeySet();
-            });
-            threads.add(Thread.currentThread());
-            await(allCalled);
+            callers.add(Thread.currentThread());
+            awaitUninterruptibly(allCalled);
             return data;
         }
     }
 
-    /** Counts the calls of configure() and close() of all instances. Only the first ones can be configured. */
-    public static final class LifecycleCountingDeserializer implements Deserializer<byte[]> {
-        static final AtomicInteger CONFIGURED = new AtomicInteger();
-        static final AtomicInteger CLOSED = new AtomicInteger();
-        static volatile int configurable;
+    /** Records the calls of each instance. The first instance is the one of the application thread. */
+    public static final class LifecycleRecordingDeserializer implements Deserializer<byte[]> {
+        static final Queue<LifecycleRecordingDeserializer> INSTANCES = new ConcurrentLinkedQueue<>();
 
-        static void reset() {
-            CONFIGURED.set(0);
-            CLOSED.set(0);
-            configurable = Integer.MAX_VALUE;
+        final List<Thread> closers = Collections.synchronizedList(new ArrayList<>());
+        volatile int configured;
+        volatile Thread caller;
+        volatile boolean interruptedInClose;
+
+        public LifecycleRecordingDeserializer() {
+            INSTANCES.add(this);
+        }
+
+        static List<Thread> closers() {
+            return INSTANCES.stream().flatMap(instance -> instance.closers.stream()).collect(Collectors.toList());
+        }
+
+        static List<Integer> closeCounts() {
+            return INSTANCES.stream().map(instance -> instance.closers.size()).collect(Collectors.toList());
         }
 
         @Override
         public void configure(Map<String, ?> configs, boolean isKey) {
-            if (CONFIGURED.incrementAndGet() > configurable)
-                throw new KafkaException("cannot be configured");
+            configured++;
         }
 
         @Override
         public byte[] deserialize(String topic, byte[] data) {
+            caller = Thread.currentThread();
             return data;
         }
 
         @Override
         public void close() {
-            CLOSED.incrementAndGet();
+            closers.add(Thread.currentThread());
+            interruptedInClose = Thread.currentThread().isInterrupted();
         }
     }
 
     /** Stays in its first call until the test lets it go on, whatever interrupts it. */
     public static final class BlockingDeserializer implements Deserializer<byte[]> {
-        static final AtomicInteger CLOSED = new AtomicInteger();
         static volatile CountDownLatch called;
         static volatile CountDownLatch proceed;
+        // opens when the instance that was called is closed
+        static volatile CountDownLatch closed;
+
+        private volatile boolean used;
 
         static void reset() {
-            CLOSED.set(0);
             called = new CountDownLatch(1);
             proceed = new CountDownLatch(1);
+            closed = new CountDownLatch(1);
         }
 
         @Override
         public byte[] deserialize(String topic, byte[] data) {
+            used = true;
             called.countDown();
-            while (proceed.getCount() > 0)
-                await(proceed);
+            awaitUninterruptibly(proceed);
             return data;
         }
 
         @Override
         public void close() {
-            CLOSED.incrementAndGet();
+            if (used)
+                closed.countDown();
         }
     }
 
-    /** Adds a metric with the same name in each instance. */
-    public static final class MetricAddingDeserializer implements Deserializer<byte[]>, Monitorable {
-        static final String METRIC = "metric-of-the-deserializer";
+    /** Stays in its first call until it is interrupted, and keeps the interrupt. */
+    public static final class InterruptKeepingDeserializer implements Deserializer<byte[]> {
+        static volatile CountDownLatch called;
+        static volatile CountDownLatch closed;
+        static volatile boolean interruptedInCall;
+        static volatile boolean interruptedInClose;
 
-        @Override
-        public void withPluginMetrics(PluginMetrics pluginMetrics) {
-            MetricName name = pluginMetrics.metricName(METRIC, "", new LinkedHashMap<>());
-            pluginMetrics.addMetric(name, (config, now) -> 1);
+        private volatile boolean used;
+
+        static void reset() {
+            called = new CountDownLatch(1);
+            closed = new CountDownLatch(1);
+            interruptedInCall = false;
+            interruptedInClose = false;
         }
 
         @Override
         public byte[] deserialize(String topic, byte[] data) {
+            used = true;
+            called.countDown();
+            try {
+                Thread.sleep(WAIT_MS);
+            } catch (InterruptedException e) {
+                interruptedInCall = true;
+                Thread.currentThread().interrupt();
+            }
+            return data;
+        }
+
+        @Override
+        public void close() {
+            if (used) {
+                interruptedInClose = Thread.currentThread().isInterrupted();
+                closed.countDown();
+            }
+        }
+    }
+
+    /** The instance that a decoder thread has called stays in close() until the test lets it go on. */
+    public static final class BlockingCloseDeserializer implements Deserializer<byte[]> {
+        static volatile CountDownLatch closing;
+        static volatile CountDownLatch proceed;
+
+        private volatile boolean used;
+
+        static void reset() {
+            closing = new CountDownLatch(1);
+            proceed = new CountDownLatch(1);
+        }
+
+        @Override
+        public byte[] deserialize(String topic, byte[] data) {
+            used = true;
+            return data;
+        }
+
+        @Override
+        public void close() {
+            if (used) {
+                closing.countDown();
+                awaitUninterruptibly(proceed);
+            }
+        }
+    }
+
+    public static final class ClusterListeningDeserializer extends BytesDeserializerForTest implements ClusterResourceListener {
+        @Override
+        public void onUpdate(ClusterResource clusterResource) {
+        }
+    }
+
+    public static final class MetricAddingDeserializer extends BytesDeserializerForTest implements Monitorable {
+        @Override
+        public void withPluginMetrics(PluginMetrics metrics) {
+        }
+    }
+
+    public static final class HeaderKeepingDeserializer extends BytesDeserializerForTest {
+        static final Queue<Header> HEADERS = new ConcurrentLinkedQueue<>();
+
+        @Override
+        public byte[] deserialize(String topic, Headers headers, byte[] data) {
+            HEADERS.add(headers.lastHeader("header"));
             return data;
         }
     }
@@ -383,17 +714,27 @@ public class DeserializerCopiesTest {
     public static final class FailingAtRecordThreeDeserializer implements Deserializer<byte[]> {
         @Override
         public byte[] deserialize(String topic, byte[] data) {
-            if (Arrays.equals(data, value(3)))
+            if (isRecordThree(data))
                 throw new IllegalArgumentException("record 3");
             return data;
         }
     }
 
-    private static void await(CountDownLatch latch) {
-        try {
-            latch.await(WAIT_MS, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-            // the caller decides whether it waits again
+    public static final class FailingOnDecoderThreadDeserializer implements Deserializer<byte[]> {
+        @Override
+        public byte[] deserialize(String topic, byte[] data) {
+            if (isRecordThree(data) && onDecoderThread())
+                throw new IllegalArgumentException("record 3");
+            return data;
+        }
+    }
+
+    public static final class FailingOnApplicationThreadDeserializer implements Deserializer<byte[]> {
+        @Override
+        public byte[] deserialize(String topic, byte[] data) {
+            if (isRecordThree(data) && !onDecoderThread())
+                throw new IllegalArgumentException("record 3");
+            return data;
         }
     }
 }
