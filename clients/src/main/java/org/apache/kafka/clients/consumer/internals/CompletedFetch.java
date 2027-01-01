@@ -153,7 +153,8 @@ public class CompletedFetch {
     // The bytes reserved for the predecoded records that were not handed out yet
     private long reservedBytes;
     private DecodedBytesLimit decodedBytesLimit;
-    // True if a decoder stopped inside the current batch and closed its records. They are opened again to go on.
+    // True if the current batch is read again from nextFetchOffset: a decoder stopped inside it and closed its records, or
+    // a record was read and then failed.
     private boolean reopenCurrentBatch;
     // The number of predecoded records already handed out. Only the application thread uses it.
     private int predecodedPos;
@@ -610,6 +611,7 @@ public class CompletedFetch {
             if (reopenCurrentBatch) {
                 // The records before nextFetchOffset are skipped below.
                 reopenCurrentBatch = false;
+                maybeCloseRecordStream();
                 openCurrentBatch(bufferSupplier);
             }
             if (records == null || !records.hasNext()) {
@@ -916,6 +918,9 @@ public class CompletedFetch {
                         + ". If needed, please seek past the record to "
                         + "continue consumption.", e);
         } catch (RuntimeException | Error e) {
+            // The record was read but not returned, so the next call reads it again.
+            if (!corruptLastRecord)
+                reopenCurrentBatch = true;
             if (!quiet)
                 throw e;
             deferredException = e;

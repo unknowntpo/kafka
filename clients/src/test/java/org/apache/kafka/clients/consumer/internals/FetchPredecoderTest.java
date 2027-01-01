@@ -362,7 +362,7 @@ public class FetchPredecoderTest {
     public void testErrorFoundByDecoderIsThrownByTheSameCall() throws Exception {
         try (Deserializers<byte[], byte[]> deserializers =
                      new Deserializers<>(new ByteArrayDeserializer(), new ErrorDeserializer(), null)) {
-            List<String> expected = List.of("records [0, 1] next 2", "TestError: boom", "records [4] next 5");
+            List<String> expected = List.of("records [0, 1] next 2", "TestError: boom", "TestError: boom", "TestError: boom", "TestError: boom");
             assertEquals(expected, outcomes(newFetch(BOOM_AT_THREE, 1, Compression.lz4().build()), deserializers));
 
             CompletedFetch fetch = newFetch(BOOM_AT_THREE, 1, Compression.lz4().build());
@@ -436,6 +436,16 @@ public class FetchPredecoderTest {
             assertThrows(TestError.class, failing::poll);
             failing.buffer.add(newFetch(i -> ("value-" + i).getBytes(), 1, Compression.lz4().build()));
             assertEquals(List.of(0L, 1L, 2L, 3L, 4L), failing.poll());
+        }
+    }
+
+    @Test
+    public void testSeekToTheRecordThatFailedReadsItAgain() throws Exception {
+        try (FailingFetch failing = FailingFetch.foundByApplicationThread(ConsumerConfig.DEFAULT_MAX_POLL_RECORDS)) {
+            assertThrows(TestError.class, failing::poll);
+            failing.subscriptions.seek(TP, 3);
+            failing.deserializer.repaired = true;
+            assertEquals(List.of(3L, 4L), failing.poll());
         }
     }
 
@@ -1393,9 +1403,11 @@ public class FetchPredecoderTest {
 
     /** Throws a {@link TestError} for the value "boom". */
     private static final class ErrorDeserializer implements Deserializer<byte[]> {
+        volatile boolean repaired;
+
         @Override
         public byte[] deserialize(String topic, byte[] data) {
-            if (Arrays.equals(data, "boom".getBytes()))
+            if (!repaired && Arrays.equals(data, "boom".getBytes()))
                 throw new TestError("boom");
             return data;
         }
@@ -1406,8 +1418,10 @@ public class FetchPredecoderTest {
         final CompletedFetch fetch;
         final FetchBuffer buffer = new FetchBuffer(new LogContext());
 
+        final ErrorDeserializer deserializer = new ErrorDeserializer();
+
         private final Deserializers<byte[], byte[]> deserializers =
-                new Deserializers<>(new ByteArrayDeserializer(), new ErrorDeserializer(), null);
+                new Deserializers<>(new ByteArrayDeserializer(), deserializer, null);
         private final ConsumerSubscriptionState subscriptions = assignedAtOffsetZero();
         private final FetchCollector<byte[], byte[]> collector;
 
