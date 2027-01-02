@@ -42,7 +42,7 @@ TRIAL = dict(warm=4, window=4, heap=1024, small=4_000_000, lz4=600_000, rounds1=
              cases3=["lz4-custom-parse"], soak=180, soak_least=60, soak_keep=32 << 20, segment=16 << 20, minutes=30,
              best={"lz4-custom-parse": 175, "small-builtin-light": 617})
 MODE = sys.argv[1]
-SECTIONS = [int(x) for x in (sys.argv[2] if len(sys.argv) > 2 else "1,2,3,4").split(",")]
+SECTIONS = [int(x) for x in (sys.argv[2] if len(sys.argv) > 2 else "1,2,3,4").split(",")] if __name__ == "__main__" else []
 P = {"full": FULL, "trial": TRIAL}[MODE]
 HERE, SRC = Path(__file__).resolve().parent, Path.cwd()
 OUT, DEADLINE = Path(os.environ["RESULTS_DIR"]), int(os.environ["DEADLINE"])
@@ -54,6 +54,7 @@ HZ = os.sysconf("SC_CLK_TCK")
 runs, notes, soak_lines, needed, targets = [], [], [], {}, {}
 children, began, failures, number = [], time.time(), 0, 0
 variety, broker, cores, jars = {}, None, {}, {}
+more_tables = []                # functions that return more lines for the summary, see next.py
 
 
 def say(text):
@@ -178,7 +179,7 @@ def snapshot(pids, pinner):
 
 # ---- setup
 
-def setup():
+def setup(topics=(("lz4", 24), ("small", 24), ("lz4", 4), ("lz4", 1))):
     say(f"{MODE}: {json.dumps(P)}")
     say(sh("lscpu | grep -E 'Model name|Thread|Core|L3|NUMA'; free -g | head -2; java -version").strip())
     plan_cpus()
@@ -206,7 +207,7 @@ def setup():
     for s in ("net.core.rmem_max=4194304", "net.core.wmem_max=4194304", "net.ipv4.tcp_rmem=4096 131072 8388608", "net.ipv4.tcp_wmem=4096 16384 8388608"):
         sh(["sudo", "sysctl", "-q", "-w", s])
     start_broker()
-    for topic, partitions in (("lz4", 24), ("small", 24), ("lz4", 4), ("lz4", 1)):
+    for topic, partitions in topics:
         load(topic, partitions)
 
 
@@ -296,8 +297,30 @@ def time_for(seconds):
     return time.time() + seconds < DEADLINE - 300
 
 
-def measure(section, case, version, rnd, partitions=24, processes=1, consumers=1, decoders=None, rate=0):
-    """Starts the consumers, pins their threads, and adds one entry to runs. rate is in MiB/s for all of them together, 0 is no limit."""
+def pauses(log, after):
+    """The pauses of a JVM that began after so many seconds of its life: the median, the longest, and the share of the time."""
+    found = [(float(m[1]), float(m[2])) for m in re.finditer(r"^\[([\d.]+)s\].*GC\(\d+\) Pause (?!Full \(Heap Inspection).* ([\d.]+)ms$", log, re.M)]
+    found = [f for f in found if f[0] > after]
+    if len(found) < 2:
+        return {}
+    return dict(gc_pause_ms=statistics.median(f[1] for f in found), gc_longest_ms=max(f[1] for f in found),
+                gc_share=sum(f[1] for f in found) / 1000 / (found[-1][0] - found[0][0]))
+
+
+def live_objects(pid, name):
+    """What is in the heap after a full collection: all of it is in use."""
+    text = sh(["jcmd", str(pid), "GC.class_histogram"])
+    (OUT / "raw" / f"{name}.histogram.gz").write_bytes(gzip.compress(text.encode()))
+    lines = [l.split() for l in text.splitlines()]
+    total = next((int(l[2]) for l in lines if l and l[0] == "Total"), 0)
+    return dict(live_mib=total / 1048576, live_most=[[l[3], int(l[1]), round(int(l[2]) / 1048576, 1)] for l in lines if re.match(r"\d+:$", l[0] if l else "")][:8])
+
+
+def measure(section, case, version, rnd, partitions=24, processes=1, consumers=1, decoders=None, rate=0, heap=None, options=(), arm=None, histogram=None, may_fail=False):
+    """
+    Starts the consumers, pins their threads, and adds one entry to runs. rate is in MiB/s for all of them together, 0 is no
+    limit. histogram: after so many seconds of the window the objects in the heap are counted, which stops the consumer.
+    """
     global failures, number
     topic, deserializer, work = CASES[case]
     lead = 4 if not rate else 12 if processes * consumers == 1 else 18          # a group of several needs some heartbeats
@@ -306,13 +329,17 @@ def measure(section, case, version, rnd, partitions=24, processes=1, consumers=1
     if broker.poll() is not None:
         raise RuntimeError("the broker has ended\n" + (W / "broker.out").read_text()[-3000:])
     number += 1
-    name, pool, heap = f"{topic}-{partitions}", cores["consumer"], P["heap"] // (2 if processes > 1 else 1)
+    name, pool, heap, more = f"{topic}-{partitions}", cores["consumer"], heap or P["heap"] // (2 if processes > 1 else 1), list(options)
     start = int(time.time()) + lead
     w0 = start + P["warm"]
     w1 = w0 + P["window"]
     per_consumer = decoders_of(version, decoders)
     procs, files = [], []
     result = dict(n=number, section=section, case=case, version=version, round=rnd, partitions=partitions, processes=processes, consumers=consumers, decoders=per_consumer, target=rate)
+    if arm:
+        result.update(arm=arm, heap=heap)
+    if may_fail:
+        result["may_fail"] = True
     counters = subprocess.Popen(["java", "-Xmx256m", "-cp", str(W / "classes"), "Counters", JMX, f"{w0}000", f"{w1}000"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     children.append(counters)
     try:
@@ -329,10 +356,11 @@ def measure(section, case, version, rnd, partitions=24, processes=1, consumers=1
                     options.append("-Dc3x.deserializerPerThread=true")
             elif work == "parse":
                 options.append("-Dbench.parse=true")
+            options += more
             if decoders and version == "new":
                 options.append(f"-Dc3x.decoderThreads={decoders}")
             files.append(base)
-            procs.append(subprocess.Popen(java(version, heap, *options, f"Screen run {BS} {name} g{number}-{start} {w1 + 1}000", cpus=flat(pool)),
+            procs.append(subprocess.Popen(java(version, heap, *options, f"Screen run {BS} {name} g{number}-{start} {w1 + (1 if histogram is None else 8)}000", cpus=flat(pool)),
                                           stdout=open(f"{base}.out", "w"), stderr=open(f"{base}.err", "w")))
         children.extend(procs)
         pids = [p.pid for p in procs]
@@ -340,10 +368,15 @@ def measure(section, case, version, rnd, partitions=24, processes=1, consumers=1
         pinner.start()
         time.sleep(max(0, w0 - time.time()))
         a = snapshot(pids, pinner)
+        if histogram is not None and histogram < P["window"]:
+            time.sleep(max(0, w0 + histogram - time.time()))
+            result.update(live_objects(pids[0], f"{number:04d}"))
         time.sleep(max(0, w1 - time.time()))
         b = snapshot(pids, pinner)
         rss = sum(int(Path(f"/proc/{p}/statm").read_text().split()[1]) * 4096 for p in pids)
         result["cpus"] = {r: sorted({",".join(map(str, sorted(pinner.done[t]))) for t, x in list(pinner.role.items()) if x == r and t in pinner.done}) for r in ("app", "dec", "net", "other")}
+        if histogram is not None and histogram >= P["window"]:
+            result.update(live_objects(pids[0], f"{number:04d}"))
         for p in procs:
             if p.wait(timeout=60):
                 raise RuntimeError("a consumer failed")
@@ -383,6 +416,7 @@ def measure(section, case, version, rnd, partitions=24, processes=1, consumers=1
                       fetches_s=fetches / seconds, broker_fetches_s=broker_counts["FetchConsumer.count"] / P["window"], connections=broker_counts["connections.max"],
                       heap_after_gc_mib=sum(heaps), rss_mib=rss / 1048576, work_ns=statistics.mean(work_ns), records_per_poll=polled / max(1, polls), checked_passes=passes,
                       **{f"{r}_cores": (b[r] - a[r]) / seconds for r in ("app", "dec", "net", "other")})
+        result.update(pauses(Path(f"{files[0]}.gc").read_text(), lead + P["warm"]))
         if rate:
             result.update(lag_s=lag * SIZE[topic] / 1048576 / rate, p99_ms=max(latency))
             result["kept_up"] = result["mib_s"] >= 0.98 * rate and result["lag_s"] < 1
@@ -390,7 +424,7 @@ def measure(section, case, version, rnd, partitions=24, processes=1, consumers=1
     except (RuntimeError, OSError, KeyError, IndexError, ValueError, subprocess.TimeoutExpired) as e:
         errors = "".join(Path(f"{f}.err").read_text()[:1500] for f in files if Path(f"{f}.err").exists())
         result.update(ok=False, error=f"{type(e).__name__} {e}", stderr=errors[:3000])
-        failures += 1
+        failures += not may_fail
     finally:
         for p in procs + [counters]:
             if p.poll() is None:
@@ -614,6 +648,8 @@ def summary(end=None):
             heap = [y for y in x if y["heap_after_gc_mib"] is not None]
             out.append(f"| {g * size // 60} to {(g + 1) * size // 60} | {middle(x, 'mib_s'):.0f} | {max(y['behind_s'] for y in x):.2f} | {middle(heap, 'heap_after_gc_mib') if heap else 0:.0f} | {middle(x, 'rss_mib'):.0f} | {middle(x, 'all_cores'):.2f} | {max(y['longest_gc_ms'] for y in x):.1f} |")
         out.append("")
+    for table in more_tables:
+        out += table()
     out += ["## Setup", "", f"- CPUs: {json.dumps(cores)}", *(f"- {n}" for n in notes), ""]
     bad = [r for r in runs if not r["ok"]]
     out += [f"- failed: {r['n']} section {r['section']} {r['case']} {r['version']}: {r['error'][:200]}" for r in bad[:20]]
@@ -625,23 +661,27 @@ def stop(*_):
     raise SystemExit("stopped by a signal")
 
 
-def main():
+def work_of_sections():
+    setup()
+    for section, of in ((section1, {1}), (sections2and3, {2, 3}), (section4, {4})):
+        if of & set(SECTIONS):
+            say(f"{section.__name__} starts")
+            section()
+
+
+def main(work=work_of_sections, name=None):
     signal.signal(signal.SIGTERM, stop)
     if MODE == "full" and os.cpu_count() < 24:
         raise SystemExit("full needs 24 CPUs or more")
     end, code = "It ended early.", 1
     try:
-        setup()
-        for section, of in ((section1, {1}), (sections2and3, {2, 3}), (section4, {4})):
-            if of & set(SECTIONS):
-                say(f"{section.__name__} starts")
-                section()
+        work()
         planned = time_for(P["warm"] + P["window"] + 30)
-        end = f"Sections {', '.join(map(str, SECTIONS))} are done." if planned else "The time was over before the sections were done."
+        end = f"{name or 'Sections ' + ', '.join(map(str, SECTIONS))}: all is done." if planned else "The time was over before the sections were done."
         code = 0
         if any("WRONG RECORDS" in r.get("error", "") for r in runs):
             end, code = "**A consumer returned wrong records.**", 1
-        elif any(not r["ok"] for r in runs):
+        elif any(not r["ok"] and not r.get("may_fail") for r in runs):
             end += " Some measurements failed, see below."
             code = 1 if MODE == "trial" else 0
     except BaseException as e:
@@ -657,4 +697,5 @@ def main():
     sys.exit(code)
 
 
-main()
+if __name__ == "__main__":
+    main()

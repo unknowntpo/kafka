@@ -24,6 +24,7 @@ import java.util.List;
  */
 public class FieldsDeserializer extends Timed<FieldsDeserializer.Fields> {
     static final class Fields {
+        byte[] extra;
         final List<String> names = new ArrayList<>(), values = new ArrayList<>();
 
         /** What the application does: it reads every name and every value once. */
@@ -36,9 +37,14 @@ public class FieldsDeserializer extends Timed<FieldsDeserializer.Fields> {
         }
     }
 
+    /** Bytes that each result has in addition: a result that is much larger than its record. */
+    static final int EXTRA = Integer.getInteger("bench.extra", 0);
+
     @Override
     public Fields deserialize(String topic, byte[] data) {
-        return parse(data);
+        Fields fields = parse(data);
+        if (EXTRA > 0) fields.extra = new byte[EXTRA];
+        return fields;
     }
 
     static Fields parse(byte[] data) {

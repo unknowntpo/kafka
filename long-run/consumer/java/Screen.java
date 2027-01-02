@@ -44,6 +44,9 @@ import org.apache.kafka.common.TopicPartition;
  *   bench.window      from,to in epoch millis: the latencies in it are counted
  *   bench.pause       pause partitions that are ahead, see below; default false
  *   bench.live        true: a producer writes the topic during the run, see below
+ *   bench.client      a file with more properties for the consumers
+ *   bench.decodedLimit   the most bytes of decoded records that wait, in place of the 32 MiB of the consumer. It is set in
+ *                     its private field, because there is no option for it
  *   bench.phases      "steady half stop recover rounds", seconds, from the start of the window
  *
  * The records are in the topic before the run. Record k of a partition "arrives" at start + k / rate, whatever the
@@ -66,6 +69,9 @@ import org.apache.kafka.common.TopicPartition;
  *                         handed out; the age of the oldest response that is not used up; the part of raw that no
  *                         decoder thread has finished, and the age of its oldest response; and the CPU time so far, in
  *                         microseconds, of all application threads, all network threads, and each decoder thread
+ *   M millis gap assigned revoked lost
+ *                         once a second: the longest time between two calls of poll() that ended in this second, in
+ *                         milliseconds, and how often partitions were assigned, revoked and lost since the start
  *   H count p50 p99 max   latency in microseconds
  *   B n0 n1 ...           the same latencies, how many in each step of Latencies
  *   O n0 n1 ...           the same for the latency in order: record n that a consumer does, from any partition, against
@@ -87,6 +93,9 @@ public class Screen {
     static final Map<Integer, String> EXPECTED = new HashMap<>();
     static final Reader[] READERS = new Reader[CONSUMERS];
     static final java.util.concurrent.atomic.AtomicLong polls = new java.util.concurrent.atomic.AtomicLong(), pollParts = new java.util.concurrent.atomic.AtomicLong();
+    static final java.util.concurrent.atomic.AtomicLong longestGap = new java.util.concurrent.atomic.AtomicLong();
+    static final java.util.concurrent.atomic.AtomicInteger assignments = new java.util.concurrent.atomic.AtomicInteger(),
+            revocations = new java.util.concurrent.atomic.AtomicInteger(), losses = new java.util.concurrent.atomic.AtomicInteger();
     static volatile boolean ended;
     static int total;
 
@@ -155,10 +164,20 @@ public class Screen {
             total = tps.size();
             c.subscribe(List.of(topic), new ConsumerRebalanceListener() {
                 @Override public void onPartitionsRevoked(Collection<TopicPartition> gone) {
+                    revocations.incrementAndGet();
+                    remove(gone);
+                }
+                // The group went on without this consumer.
+                @Override public void onPartitionsLost(Collection<TopicPartition> gone) {
+                    losses.incrementAndGet();
+                    remove(gone);
+                }
+                void remove(Collection<TopicPartition> gone) {
                     for (TopicPartition tp : gone) { mine.remove(partitions[tp.partition()]); partitions[tp.partition()].done = -1; }
                     changed();
                 }
                 @Override public void onPartitionsAssigned(Collection<TopicPartition> added) {
+                    assignments.incrementAndGet();
                     for (TopicPartition tp : added) {
                         Partition p = partitions[tp.partition()];
                         // Of a consumer that had it before: position() would wait here for the end of this callback.
@@ -173,6 +192,7 @@ public class Screen {
                 }
                 void changed() { assigned = mine.size(); assignedMillis = System.currentTimeMillis(); restart(System.nanoTime()); }
             });
+            long polledAt = System.nanoTime();
             long scheduleStart = nanos(Long.getLong("bench.start", MILLIS_0));
             while (System.nanoTime() < end) {
                 if (!measured && System.nanoTime() >= scheduleStart) { restart(scheduleStart); measured = true; }
@@ -183,6 +203,9 @@ public class Screen {
                     published = new long[] {records, bytes, errors, passes, badPasses, slept};
                     continue;
                 }
+                long now = System.nanoTime();
+                longestGap.accumulateAndGet(now - polledAt, Math::max);
+                polledAt = now;
                 var polled = c.poll(Duration.ofMillis(pausedNow > 0 ? 10 : 200));
                 if (!polled.isEmpty()) { polls.incrementAndGet(); pollParts.addAndGet(polled.partitions().size()); }
                 for (ConsumerRecord<byte[], Object> r : polled) {
@@ -278,6 +301,7 @@ public class Screen {
             if (line.startsWith("p")) EXPECTED.put(Integer.parseInt(line.substring(1, line.indexOf(' '))), line.substring(line.indexOf(' ') + 1));
         System.out.println("CODE " + Class.forName(System.getProperty("bench.class")).getProtectionDomain().getCodeSource().getLocation().getPath()
                 + " " + Runtime.getRuntime().availableProcessors());
+        System.out.println("BORN " + ManagementFactory.getRuntimeMXBean().getStartTime());      // where the clock of the GC log begins
         Thread[] threads = new Thread[CONSUMERS];
         for (int i = 0; i < CONSUMERS; i++) {
             Properties p = new Properties();
@@ -290,7 +314,10 @@ public class Screen {
             p.put("receive.buffer.bytes", System.getProperty("bench.receiveBuffer", "-1"));
             p.put("key.deserializer", "org.apache.kafka.common.serialization.ByteArrayDeserializer");
             p.put("value.deserializer", Bench.DESERIALIZER);
-            Reader r = READERS[i] = new Reader(new KafkaConsumer<>(p), a[2], nanos(Long.parseLong(a[4])));
+            Bench.addClientFile(p);
+            KafkaConsumer<byte[], Object> c = new KafkaConsumer<>(p);
+            if (Long.getLong("bench.decodedLimit") != null) setDecodedLimit(c, Long.getLong("bench.decodedLimit"));
+            Reader r = READERS[i] = new Reader(c, a[2], nanos(Long.parseLong(a[4])));
             threads[i] = new Thread(() -> {
                 try (r.c) { r.run(); } catch (Throwable t) { t.printStackTrace(); System.exit(3); }
             }, "app");
@@ -320,6 +347,14 @@ public class Screen {
         System.out.println("THREADS " + decoders + " 0");
         System.out.println("Q " + polls + " " + pollParts + " " + sum[0]);
         System.out.println("DONE " + sum[2] + " " + sum[3] + " " + sum[4]);
+    }
+
+    static void setDecodedLimit(KafkaConsumer<?, ?> c, long bytes) throws ReflectiveOperationException {
+        Object decoded = Bench.field(Bench.field(Bench.field(Bench.field(c, "delegate"), "fetchBuffer"), "limit"), "decoded");
+        var limit = decoded.getClass().getDeclaredField("limit");
+        limit.setAccessible(true);
+        limit.set(decoded, bytes);
+        if ((long) Bench.field(decoded, "limit") != bytes) throw new IllegalStateException("the limit was not set");
     }
 
     static long quantile(long[] counts, long n, double q) {
@@ -371,6 +406,7 @@ public class Screen {
                     System.out.println("T " + now + " " + records + " " + bytes + " " + assigned + " " + last + " " + metric("fetch-total", "consumer-fetch-manager-metrics")
                             + " " + Bench.heapPeak() + " " + rawSum / samples + " " + rawMax + " " + slept / 1_000_000
                             + " " + Arrays.stream(READERS).mapToLong(r -> Bench.longestFetch(r.c)).max().getAsLong());
+                    System.out.println("M " + now + " " + longestGap.getAndSet(0) / 1_000_000 + " " + assignments + " " + revocations + " " + losses);
                     System.out.println(Bench.counts(now, Arrays.stream(READERS).map(r -> r.c).collect(Collectors.toList())));
                     rawSum = rawMax = samples = 0;
                 }

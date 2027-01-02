@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# common.sh full|trial [sections]: installs a JDK and starts bench.py
+# common.sh full|trial [sections]: installs a JDK and starts bench.py, or the file in SCRIPT
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 export DEBIAN_FRONTEND=noninteractive
@@ -30,4 +30,4 @@ beforeProject { p ->
   p.repositories { maven { url = mirror } }
 }
 G
-exec python3 -u "$here/bench.py" "$@"
+exec python3 -u "$here/${SCRIPT:-bench.py}" "$@"

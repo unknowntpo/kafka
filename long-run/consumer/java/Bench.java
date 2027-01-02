@@ -160,6 +160,14 @@ public class Bench {
         }
     }
 
+    /** Adds the properties of the file bench.client, if there is one, to those of a client: for example what TLS needs. */
+    static void addClientFile(Map<Object, Object> to) throws java.io.IOException {
+        if (System.getProperty("bench.client") == null) return;
+        Properties more = new Properties();
+        try (var in = Files.newBufferedReader(Path.of(System.getProperty("bench.client")))) { more.load(in); }
+        to.putAll(more);
+    }
+
     static long beforeTail(long end) {
         long tail = Long.getLong("bench.tail", 0);
         if (end <= tail) throw new IllegalStateException("only " + end + " records in a partition, and the last " + tail + " are not read");

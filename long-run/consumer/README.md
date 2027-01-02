@@ -41,4 +41,14 @@ What to keep in mind:
 - Each application thread has a core for itself, and decoder and network threads have cores of their own as long as there
   are enough. `runs.jsonl` has the CPUs of each kind of thread for each measurement.
 
-Results: `summary.md`, `runs.jsonl` (one line for each measurement), `soak.jsonl` (one line for each minute), `raw/`.
+`next.sh` and `trial-next.sh` run `next.py`, which measures four more things. Its first lines have the times.
+
+- What is in the heap of one new consumer when the deserializer parses, and what makes it smaller.
+- CPU, memory and connections of a whole cluster: 3 brokers, a controller and the consumers, at the same traffic. Trunk
+  gets as many consumers as it needs, with one partition each. The new version gets one consumer and as few partitions
+  as it needs, and in a third arm the partitions of trunk. The logs are on the disk. With TLS only the clients use it.
+- The traffic goes to three times as much and back.
+- What 1000 and 4000 consumers that only send heartbeats cost the group coordinator.
+
+Results: `summary.md`, `runs.jsonl` (one line for each measurement), `soak.jsonl` (one line for each minute), `more.jsonl`
+(one line for each measurement of `next.py`), `raw/`.
