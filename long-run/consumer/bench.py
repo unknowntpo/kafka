@@ -313,7 +313,7 @@ def live_objects(pid, name):
     (OUT / "raw" / f"{name}.histogram.gz").write_bytes(gzip.compress(text.encode()))
     lines = [l.split() for l in text.splitlines()]
     total = next((int(l[2]) for l in lines if l and l[0] == "Total"), 0)
-    return dict(live_mib=total / 1048576, live_most=[[l[3], int(l[1]), round(int(l[2]) / 1048576, 1)] for l in lines if re.match(r"\d+:$", l[0] if l else "")][:8])
+    return dict(live_mib=total / 1048576, live_most=[[l[3], int(l[1]), round(int(l[2]) / 1048576, 1)] for l in lines if len(l) > 3 and re.match(r"\d+:$", l[0])][:8])
 
 
 def measure(section, case, version, rnd, partitions=24, processes=1, consumers=1, decoders=None, rate=0, heap=None, options=(), arm=None, histogram=None, may_fail=False):
