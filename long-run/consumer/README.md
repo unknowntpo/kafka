@@ -18,6 +18,7 @@ limitations under the License.
 
 `full.sh` measures, `trial.sh` only checks that every step works on a small machine. Both need `RESULTS_DIR` and
 `DEADLINE` and run in the root of the source tree. They build this branch and trunk, and start one broker of trunk.
+`rest.sh` and `trial-rest.sh` do the same without section 1.
 
 1. One new consumer against one trunk consumer. Records of 1 KiB with LZ4, and of 100 bytes without compression.
    The deserializer is `ByteArrayDeserializer` (builtin) or a class that Kafka does not know (custom, with
@@ -36,7 +37,7 @@ What to keep in mind:
 - In sections 1 to 3 the records are in the topic before the consumers start. In section 2 a record "arrives" at a fixed
   time and the application thread sleeps until then, so a fetch nearly always finds data. Consumers that read new records
   as they are written send more and smaller fetches.
-- In section 2 the traffic is chosen from what one *new* consumer can do.
+- In section 2 the traffic is chosen from what one *new* consumer can do. Without section 1 that number comes from an earlier run.
 - Each application thread has a core for itself, and decoder and network threads have cores of their own as long as there
   are enough. `runs.jsonl` has the CPUs of each kind of thread for each measurement.
 

@@ -13,5 +13,5 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# The measurement, about 8.5 hours on 30 CPUs. The time of each section is at the top of bench.py.
+# The measurement, about 8.2 hours on 30 CPUs. The time of each section is at the top of bench.py.
 exec bash "$(dirname "$0")/common.sh" full

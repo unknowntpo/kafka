@@ -15,28 +15,34 @@
 """
 Compares the consumer of this branch with the one of trunk. See README.md for what is measured.
 
-  bench.py full|trial        needs RESULTS_DIR and DEADLINE (epoch seconds), and runs in the root of the source tree
+  bench.py full|trial [sections]     needs RESULTS_DIR and DEADLINE (epoch seconds), and runs in the root of the source tree
+                                     sections is for example 2,3,4. Without it all of them run.
 
-Estimated time of "full" on 30 CPUs, in the order of importance. What does not fit before DEADLINE is left out from the end.
+Sections 2 and 3 take turns, one round of each at a time, so that both have results if the run is cut off.
+Estimated time of "full" on 30 CPUs. What does not fit before DEADLINE is left out from the end.
   setup       0.3 h   JDK, two builds, a broker, four topics
   section 1   2.0 h   one new consumer against one trunk consumer, 8 cases, 8 rounds
-  section 2   2.1 h   consumers needed for the same traffic, 4 cases, a search and then 6 rounds
+  section 2   1.7 h   consumers needed for the same traffic, 4 cases, a search and then 5 rounds
   section 3   1.9 h   1, 2 and 4 decoder threads with 1, 4 and 24 partitions, 2 cases, 5 rounds
   section 4   2.1 h   one new consumer at a fixed rate for 2 hours
 """
-import gzip, json, math, os, re, shutil, signal, statistics, subprocess, sys, threading, time
+import gzip, json, os, re, shutil, signal, statistics, subprocess, sys, threading, time
 from pathlib import Path
 
 TRUNK = "33ad0889c237a5aa686810ad51ca737d873a87c9"
 # git hash of clients/src/main of each version: the build stops if it is another one
 TREES = {"trunk": "cc5fb78105dd03f5b82c121228b77c2069a1a6cd", "new": "24f376836667cc3cfb975272d025eb2789d3a7f6"}
-FULL = dict(warm=20, window=30, heap=4096, small=28_000_000, lz4=6_000_000, rounds1=8, rounds2=6, rounds3=5, steps=[1, 2, 3, 4, 6, 8],
+FULL = dict(warm=20, window=30, heap=4096, small=28_000_000, lz4=6_000_000, rounds1=8, rounds2=5, rounds3=5, steps=[1, 2, 3, 4, 6, 8],
             cases2=["lz4-custom-parse", "small-custom-parse", "lz4-builtin-light", "small-builtin-light"],
-            cases3=["lz4-builtin-light", "lz4-custom-parse"], soak=7200, soak_least=3600, soak_keep=512 << 20, segment=128 << 20, minutes=600)
-TRIAL = dict(warm=4, window=4, heap=1024, small=4_000_000, lz4=600_000, rounds1=2, rounds2=1, rounds3=1, steps=[1, 2],
+            cases3=["lz4-builtin-light", "lz4-custom-parse"], soak=7200, soak_least=3600, soak_keep=512 << 20, segment=128 << 20, minutes=600,
+            # MiB/s of one new consumer in an earlier run of section 1 on the same type of machine, for when section 1 does not run
+            best={"lz4-custom-parse": 379, "small-custom-parse": 271.5, "lz4-builtin-light": 2768, "small-builtin-light": 1382.6})
+TRIAL = dict(warm=4, window=4, heap=1024, small=4_000_000, lz4=600_000, rounds1=2, rounds2=2, rounds3=2, steps=[1, 2],
              cases2=["lz4-custom-parse", "small-builtin-light"],
-             cases3=["lz4-custom-parse"], soak=180, soak_least=60, soak_keep=32 << 20, segment=16 << 20, minutes=30)
+             cases3=["lz4-custom-parse"], soak=180, soak_least=60, soak_keep=32 << 20, segment=16 << 20, minutes=30,
+             best={"lz4-custom-parse": 175, "small-builtin-light": 617})
 MODE = sys.argv[1]
+SECTIONS = [int(x) for x in (sys.argv[2] if len(sys.argv) > 2 else "1,2,3,4").split(",")]
 P = {"full": FULL, "trial": TRIAL}[MODE]
 HERE, SRC = Path(__file__).resolve().parent, Path.cwd()
 OUT, DEADLINE = Path(os.environ["RESULTS_DIR"]), int(os.environ["DEADLINE"])
@@ -400,9 +406,8 @@ def measure(section, case, version, rnd, partitions=24, processes=1, consumers=1
                 text = Path(f"{base}.{kind}").read_text()
                 text = "\n".join(l for l in text.splitlines() if not re.match(r"[LFBO] ", l))      # the lines of each 0.1 s are too many to keep
                 (OUT / "raw" / f"{number:04d}-{base.name}.{kind}.gz").write_bytes(gzip.compress(text.encode()))
-    short = " ".join(f"{k}={result[k]:.2f}" for k in ("mib_s", "cpu_per_gib", "app_cores", "dec_cores", "net_cores", "broker_cores", "fetches_s", "heap_after_gc_mib", "lag_s") if k in result)
-    say(f"RUN {number} s{section} {case} {version} r{rnd} partitions={partitions} {processes}x{consumers} decoders={per_consumer} target={rate:.0f} "
-        + (short + (f" kept_up={result['kept_up']}" if rate else "") if result["ok"] else "FAILED " + result["error"] + result["stderr"][:600]))
+    # the whole entry, so that the log is enough if the files are lost
+    say("RUN " + json.dumps({k: round(v, 3) if isinstance(v, float) else v for k, v in result.items()}))
     progress()
     if failures >= 5:
         raise RuntimeError("five measurements in a row failed")
@@ -420,17 +425,19 @@ def section1():
 
 def best(case):
     found = [x["mib_s"] for x in runs if x["ok"] and x["section"] == 1 and x["case"] == case and x["version"] == "new"]
-    return statistics.median(found) if found else None
+    return statistics.median(found) if found else None if 1 in SECTIONS else P["best"].get(case)
 
 
-def section2():
+WAYS = {"new": ("new", lambda n: dict(processes=n)), "trunk processes": ("trunk", lambda n: dict(processes=n)), "trunk one process": ("trunk", lambda n: dict(consumers=n))}
+
+
+def section2_search():
     """The traffic is 90% of what one new consumer can do. Which number of consumers keeps up with it?"""
     for case in P["cases2"]:
         if not best(case):
             continue
         targets[case] = rate = round(0.9 * best(case))
-        ways = {"new": ("new", lambda n: dict(processes=n)), "trunk processes": ("trunk", lambda n: dict(processes=n)), "trunk one process": ("trunk", lambda n: dict(consumers=n))}
-        for way, (version, shape) in ways.items():
+        for way, (version, shape) in WAYS.items():
             for n in P["steps"]:
                 if way == "trunk one process" and n == 1:
                     continue                                            # the same as one process with one
@@ -438,21 +445,33 @@ def section2():
                 if x and x["ok"] and x["kept_up"]:
                     needed[case, way] = n
                     break
-        for r in range(1, P["rounds2"] + 1):
-            order = list(ways)
-            order = order[r % 3:] + order[:r % 3]
-            for way in order if r % 2 else order[::-1]:
-                version, shape = ways[way]
-                measure(2, case, version, r, rate=rate, **shape(needed.get((case, way), P["steps"][-1])))
 
 
-def section3():
+def section2_round(r):
+    for case, rate in targets.items():
+        order = list(WAYS)
+        order = order[r % 3:] + order[:r % 3]
+        for way in order if r % 2 else order[::-1]:
+            version, shape = WAYS[way]
+            measure(2, case, version, r, rate=rate, **shape(needed.get((case, way), P["steps"][-1])))
+
+
+def section3_round(r):
     arms = [(p, v, d) for p in (1, 4, 24) for v, d in (("trunk", None), ("new", 1), ("new", 2), ("new", 4))]
-    for r in range(1, P["rounds3"] + 1):
-        for case in P["cases3"]:
-            turned = arms[r * 5 % 12:] + arms[:r * 5 % 12]
-            for p, v, d in turned if r % 2 else turned[::-1]:
-                measure(3, case, v, r, partitions=p, decoders=d)
+    for case in P["cases3"]:
+        turned = arms[r * 5 % 12:] + arms[:r * 5 % 12]
+        for p, v, d in turned if r % 2 else turned[::-1]:
+            measure(3, case, v, r, partitions=p, decoders=d)
+
+
+def sections2and3():
+    if 2 in SECTIONS:
+        section2_search()
+    for r in range(1, max(P["rounds2"], P["rounds3"]) + 1):
+        if 2 in SECTIONS and r <= P["rounds2"]:
+            section2_round(r)
+        if 3 in SECTIONS and r <= P["rounds3"]:
+            section3_round(r)
 
 
 def section4():
@@ -538,8 +557,7 @@ def progress(what=None):
     last = runs[-1] if runs else None
     text = [what or (f"section {last['section']}, round {last['round']}, {last['case']}" if last else "starting"),
             f"{len(runs)} measurements, {sum(not r['ok'] for r in runs)} failed, {(time.time() - began) / 3600:.1f} h since the start, {(DEADLINE - time.time()) / 3600:.1f} h left"]
-    (OUT / "progress.md").write_text("\n\n".join(text) + "\n")
-    summary()
+    (OUT / "progress.md").write_text("\n\n".join(text) + "\n\n" + summary() + "\n")
 
 
 def middle(found, key):
@@ -562,32 +580,32 @@ def summary(end=None):
             f"Trunk is {TRUNK[:10]}. All numbers are medians over the rounds. A ratio compares the two versions in the same round: median (lowest to highest).", ""]
     if any(r["section"] == 1 for r in good):
         out += ["## 1. One new consumer against one trunk consumer, 24 partitions, no rate limit", "",
-                "| data, deserializer, work | rounds | trunk MiB/s | new MiB/s | new / trunk | trunk CPU s/GiB | new CPU s/GiB | trunk heap after GC MiB | new heap after GC MiB |", "|---|--:|--:|--:|--:|--:|--:|--:|--:|"]
+                "| data, deserializer, work | rounds | decoder threads of new | trunk MiB/s | new MiB/s | new / trunk | trunk cores used | new cores used | trunk CPU s/GiB | new CPU s/GiB | trunk heap after GC MiB | new heap after GC MiB |", "|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|"]
         for case in CASES:
             t, n = ([r for r in good if r["section"] == 1 and r["case"] == case and r["version"] == v] for v in ("trunk", "new"))
             if t and n:
-                out.append(f"| {case} | {min(len(t), len(n))} | {middle(t, 'mib_s'):.0f} | {middle(n, 'mib_s'):.0f} | {ratios(n, t, 'mib_s')} | {middle(t, 'cpu_per_gib'):.2f} | {middle(n, 'cpu_per_gib'):.2f} | {middle(t, 'heap_after_gc_mib'):.0f} | {middle(n, 'heap_after_gc_mib'):.0f} |")
+                out.append(f"| {case} | {min(len(t), len(n))} | {middle(n, 'decoders'):.0f} | {middle(t, 'mib_s'):.0f} | {middle(n, 'mib_s'):.0f} | {ratios(n, t, 'mib_s')} | {middle(t, 'cpu_cores'):.2f} | {middle(n, 'cpu_cores'):.2f} | {middle(t, 'cpu_per_gib'):.2f} | {middle(n, 'cpu_per_gib'):.2f} | {middle(t, 'heap_after_gc_mib'):.0f} | {middle(n, 'heap_after_gc_mib'):.0f} |")
         out.append("")
     if targets:
-        out += ["## 2. Consumers needed for the same traffic", "", "The traffic is 90% of what one new consumer did in section 1. \"Needed\" is the smallest number that kept up in the search "
+        out += ["## 2. Consumers needed for the same traffic", "", "The traffic is 90% of what one new consumer can do without a limit. \"Needed\" is the smallest number that kept up in the search "
                 f"(of {P['steps']}). The other columns are from the rounds after it.", "",
-                "| case | MiB/s | consumers | needed | rounds kept up | client CPU cores | broker CPU cores | fetches/s | connections | client RSS MiB | p99 ms |", "|---|--:|---|--:|--:|--:|--:|--:|--:|--:|--:|"]
+                "| case | MiB/s | consumers | needed | decoder threads of each | rounds kept up | client cores used | broker CPU cores | fetches/s | connections | client heap after GC MiB | client RSS MiB | p99 ms |", "|---|--:|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|"]
         for case, rate in targets.items():
             for way, v, many in (("new", "new", None), ("trunk processes", "trunk", False), ("trunk one process", "trunk", True)):
                 f = [r for r in good if r["section"] == 2 and r["case"] == case and r["version"] == v and r["round"] and (many is None or (r["consumers"] > 1) == many)]
                 if f:
-                    out.append(f"| {case} | {rate} | {way} | {needed.get((case, way), 'more than ' + str(P['steps'][-1]))} | {sum(r['kept_up'] for r in f)} of {len(f)} | {middle(f, 'cpu_cores'):.2f} | {middle(f, 'broker_cores'):.2f} | "
-                               f"{middle(f, 'broker_fetches_s'):.0f} | {middle(f, 'connections'):.0f} | {middle(f, 'rss_mib'):.0f} | {middle(f, 'p99_ms'):.0f} |")
+                    out.append(f"| {case} | {rate} | {way} | {needed.get((case, way), 'more than ' + str(P['steps'][-1]))} | {middle(f, 'decoders'):.0f} | {sum(r['kept_up'] for r in f)} of {len(f)} | {middle(f, 'cpu_cores'):.2f} | {middle(f, 'broker_cores'):.2f} | "
+                               f"{middle(f, 'broker_fetches_s'):.0f} | {middle(f, 'connections'):.0f} | {middle(f, 'heap_after_gc_mib'):.0f} | {middle(f, 'rss_mib'):.0f} | {middle(f, 'p99_ms'):.0f} |")
         out.append("")
     if any(r["section"] == 3 for r in good):
-        out += ["## 3. Decoder threads and partitions, one consumer, MiB/s", "", "| case | partitions | trunk | new, 1 decoder | new, 2 decoders | new, 4 decoders |", "|---|--:|--:|--:|--:|--:|"]
+        out += ["## 3. Decoder threads and partitions, one consumer", "", "MiB/s, and in brackets the cores that the client used.", "", "| case | partitions | rounds | trunk | new, 1 decoder | new, 2 decoders | new, 4 decoders |", "|---|--:|--:|--:|--:|--:|--:|"]
         for case in P["cases3"]:
             for p in (1, 4, 24):
                 cells = [[r for r in good if r["section"] == 3 and r["case"] == case and r["partitions"] == p and r["decoders"] == d] for d in (0, 1, 2, 4)]
-                out.append(f"| {case} | {p} | " + " | ".join(f"{middle(c, 'mib_s'):.0f}" if c else "-" for c in cells) + " |")
+                out.append(f"| {case} | {p} | {min(map(len, cells))} | " + " | ".join(f"{middle(c, 'mib_s'):.0f} ({middle(c, 'cpu_cores'):.2f})" if c else "-" for c in cells) + " |")
         out.append("")
     if soak_lines:
-        out += ["## 4. One new consumer at a fixed rate", "", "| minutes | MiB/s | behind, s (most) | heap after GC MiB | RSS MiB | client CPU cores | longest GC ms |", "|---|--:|--:|--:|--:|--:|--:|"]
+        out += ["## 4. One new consumer at a fixed rate", "", f"It has {decoders_of('new', None)} decoder threads.", "", "| minutes | MiB/s | behind, s (most) | heap after GC MiB | RSS MiB | client cores used | longest GC ms |", "|---|--:|--:|--:|--:|--:|--:|"]
         size = 600 if MODE == "full" else 60
         groups = {}
         for x in soak_lines:
@@ -600,6 +618,7 @@ def summary(end=None):
     bad = [r for r in runs if not r["ok"]]
     out += [f"- failed: {r['n']} section {r['section']} {r['case']} {r['version']}: {r['error'][:200]}" for r in bad[:20]]
     (OUT / "summary.md").write_text("\n".join(out) + "\n")
+    return "\n".join(out)
 
 
 def stop(*_):
@@ -613,11 +632,12 @@ def main():
     end, code = "It ended early.", 1
     try:
         setup()
-        for section in (section1, section2, section3, section4):
-            say(f"{section.__name__} starts")
-            section()
+        for section, of in ((section1, {1}), (sections2and3, {2, 3}), (section4, {4})):
+            if of & set(SECTIONS):
+                say(f"{section.__name__} starts")
+                section()
         planned = time_for(P["warm"] + P["window"] + 30)
-        end = "All sections are done." if planned else "The time was over before all sections were done."
+        end = f"Sections {', '.join(map(str, SECTIONS))} are done." if planned else "The time was over before the sections were done."
         code = 0
         if any("WRONG RECORDS" in r.get("error", "") for r in runs):
             end, code = "**A consumer returned wrong records.**", 1
